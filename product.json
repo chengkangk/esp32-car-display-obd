@@ -28,22 +28,22 @@
     "last_observed_port": "COM15",
     "identified_date": "2026-11-04"
   },
-  "device_backup": "backups/obd-1.75b-2026-11-04-b81f3fd021ec/manifest.json",
+  "device_backup": "backups/obd-wifi-2026-11-07-b81f3fd021ec/manifest.json",
   "deployment_record": "docs/obd-first-flash-2026-11-04.md",
   "last_deployment": {
-    "date": "2026-11-04",
-    "flash_record": "artifacts/obd-flash-2026-11-04/flash-render.json",
-    "startup_log": "artifacts/obd-flash-2026-11-04/startup-render.log",
-    "app_sha256": "b6e0f97f76a12695d13ae9f613b4d89ce824cca290491ff2688b03d090d707ab",
+    "date": "2026-11-07",
+    "flash_record": "artifacts/obd-no-battery-flash-2026-11-07/flash.json",
+    "startup_log": "artifacts/obd-no-battery-flash-2026-11-07/startup.log",
+    "app_sha256": "30fb3ada85e8eda091763353fbc16049f938eb3ceb323eac7d46dbda11b65e22",
     "car_frames": 720,
     "dashboard_frames": 8,
     "mounting": "usb-bottom",
     "wifi_configured": false,
     "visual_touch_acceptance": {
-      "orientation": "user-confirmed",
-      "basic_clicks": "user-confirmed",
-      "white_edges": "user-confirmed-gone",
-      "auto_smoothness": "user-confirmed-visibly-smoother"
+      "orientation": "awaiting-user-recheck",
+      "basic_clicks": "awaiting-user-recheck",
+      "white_edges": "bottom-edge-fix-deployed-awaiting-user",
+      "auto_smoothness": "awaiting-user-recheck"
     }
   },
   "remote_repository": null
