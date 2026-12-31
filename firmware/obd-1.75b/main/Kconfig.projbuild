@@ -5,4 +5,11 @@ config OBD_WIFI_SSID
 config OBD_WIFI_PASSWORD
     string "Development Wi-Fi password"
     default ""
+config OBD_ELM_HOST
+    string "ELM327 adapter IPv4 address (blank disables real OBD)"
+    default ""
+config OBD_ELM_PORT
+    int "ELM327 adapter TCP port (0 disables real OBD)"
+    range 0 65535
+    default 0
 endmenu

@@ -3,6 +3,7 @@
 #include "esp_timer.h"
 #include "freertos/semphr.h"
 #include "nvs.h"
+#include "bsp/display.h"
 #include <cstring>
 
 namespace app {
@@ -36,7 +37,7 @@ void run(void *) {
                                               cmd.restore, time, engine); break;
             case Action::BeginEdit: editor.begin(); view.save = View::Save::None; break;
             case Action::SelectDigit: editor.select(cmd.value); break;
-            case Action::AdjustDigit: editor.adjust(cmd.value); view.save = View::Save::None; break;
+            case Action::SetDigit: editor.set_digit(cmd.value); view.save = View::Save::None; break;
             case Action::SaveTarget:
                 if (!editor.editing()) break;
                 if (!editor.can_save()) { view.save = View::Save::Invalid; break; }
@@ -48,6 +49,10 @@ void run(void *) {
                 editor.saved();
                 engine.set_target(editor.current());
                 view.save = View::Save::Success;
+                break;
+            case Action::Brightness:
+                if (cmd.value >= 10 && cmd.value <= 100 &&
+                    bsp_display_brightness_set(cmd.value) == ESP_OK) view.brightness = cmd.value;
                 break;
             case Action::Network: std::memcpy(view.address, cmd.address, sizeof(view.address)); break;
             case Action::RealConnection: engine.real_connected(cmd.value != 0); break;

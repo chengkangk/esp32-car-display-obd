@@ -42,6 +42,7 @@ public:
     void begin();
     void select(unsigned digit);
     void adjust(int direction);
+    void set_digit(unsigned value);
     // Call only after durable storage succeeds. Failure leaves the editor open.
     bool saved();
     bool editing() const { return editing_; }
@@ -50,6 +51,7 @@ public:
     uint16_t candidate() const { return candidate_; }
     unsigned selected() const { return selected_; }
 private:
+    static constexpr int weights_[4] = {1000, 100, 10, 1};
     uint16_t current_, candidate_;
     unsigned selected_ = 0;
     bool editing_ = false;

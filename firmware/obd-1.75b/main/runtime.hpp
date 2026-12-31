@@ -5,7 +5,7 @@
 #include "freertos/task.h"
 
 namespace app {
-enum class Action { Session, Control, BeginEdit, SelectDigit, AdjustDigit, SaveTarget,
+enum class Action { Session, Control, BeginEdit, SelectDigit, SetDigit, SaveTarget, Brightness,
                     Network, RealConnection, RealValue };
 struct Command {
     Action action = Action::Control;
@@ -18,6 +18,7 @@ struct Command {
     uint32_t request_id = 0;
     obd::Millis deadline = 0;
 };
+inline constexpr int kDefaultBrightness = 70;
 struct View {
     obd::Snapshot dashboard;
     bool editing = false;
@@ -25,6 +26,7 @@ struct View {
     unsigned selected = 0;
     enum class Save { None, Invalid, Failed, Success } save = Save::None;
     char address[64] = "Wi-Fi not configured";
+    int brightness = kDefaultBrightness;
 };
 void start_runtime();
 bool post(Command command); // Nonblocking; appropriate for GUI callbacks.

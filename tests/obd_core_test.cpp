@@ -43,6 +43,10 @@ void editing() {
     e.adjust(1); CHECK(e.saved() && e.current() == 1 && !e.editing());
     e.begin(); e.select(0); e.adjust(-1);
     CHECK(e.candidate() == 9001 && e.current() == 1);
+    e.select(1); e.set_digit(7);
+    CHECK(e.candidate() == 9701 && e.current() == 1);
+    e.set_digit(10);
+    CHECK(e.candidate() == 9701);
     TargetEditor restarted(e.current());
     CHECK(restarted.current() == 1);
 }
@@ -88,6 +92,7 @@ void simulation_and_lease() {
     CHECK(e.snapshot(0).source == Source::Real);
     CHECK(!c.open(8, 100, e));
     CHECK(c.command(7, 1, 1, false, 10, e));
+    CHECK(e.snapshot(10).data.coolant.valid && e.snapshot(10).data.coolant.value == 90);
     e.tick(510); CHECK(e.snapshot(510).data.rpm.value == 1300);
     CHECK(c.command(7, 2, 3, false, 510, e));
     e.tick(710); CHECK(e.snapshot(710).data.rpm.value == 1100);
@@ -100,6 +105,7 @@ void simulation_and_lease() {
     CHECK(!c.command(7, 4, 1, false, 5001, e));
     CHECK(c.command(8, 1, 0, true, 5001, e));
     CHECK(e.snapshot(5001).source == Source::Real && !e.snapshot(5001).data.rpm.valid);
+    CHECK(!e.snapshot(5001).data.coolant.valid);
     e.buttons(true, false, 5100);
     for (Millis t = 5300; t < 16000; t += 200) e.buttons(true, false, t);
     CHECK(e.snapshot(16000).data.rpm.value == 9999);

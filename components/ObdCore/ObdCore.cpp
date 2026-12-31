@@ -44,11 +44,14 @@ void TargetEditor::begin() {
 void TargetEditor::select(unsigned digit) { if (digit < 4) selected_ = digit; }
 void TargetEditor::adjust(int direction) {
     if (!editing_ || !direction) return;
-    static constexpr int weights[] = {1000, 100, 10, 1};
-    const int weight = weights[selected_];
+    const int digit = candidate_ / weights_[selected_] % 10;
+    set_digit((digit + (direction > 0 ? 1 : 9)) % 10);
+}
+void TargetEditor::set_digit(unsigned value) {
+    if (!editing_ || value > 9) return;
+    const int weight = weights_[selected_];
     const int digit = candidate_ / weight % 10;
-    const int next = (digit + (direction > 0 ? 1 : 9)) % 10;
-    candidate_ = static_cast<uint16_t>(candidate_ + (next - digit) * weight);
+    candidate_ = static_cast<uint16_t>(candidate_ + (static_cast<int>(value) - digit) * weight);
 }
 bool TargetEditor::saved() {
     if (!editing_ || !can_save()) return false;
@@ -80,7 +83,9 @@ void Engine::set_target(uint16_t target) {
 }
 Telemetry Engine::selected_data(Millis now) const {
     if (source_ == Source::Phone) {
-        return {{phone_rpm_, true, now}, {(phone_rpm_ * 50 + 2000) / 4000, true, now}, {}, {}};
+        constexpr int simulated_coolant_celsius = 90;
+        return {{phone_rpm_, true, now}, {(phone_rpm_ * 50 + 2000) / 4000, true, now},
+                {simulated_coolant_celsius, true, now}, {}};
     }
     if (!connected_) return {};
     return {fresh(real_.rpm, now), fresh(real_.speed, now),
