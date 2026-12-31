@@ -25,12 +25,20 @@ def encode(source, size, kind):
         raise ValueError(f"Unexpected dimensions: {source}")
     if kind >= 2:
         return zlib.compress(rgba.tobytes("raw", "BGRA"), 6)
-    if kind == 0:
+    if kind == 0 and size == (368, 272):
+        # MR2: 368 / 304 = 1.211. Keep the reflection, trim only empty sky.
+        if rgba.size != (448, 368):
+            raise ValueError(f"Expected 448x368 MR2 source: {source}")
+        if any(max(channel.getextrema()) > 8 for channel in rgba.crop((0, 0, 448, 37)).split()[:3]):
+            raise ValueError(f"Top crop would lose visible content: {source}")
+        rgba = rgba.resize((368, 302), Image.Resampling.LANCZOS).crop((0, 30, 368, 302))
+    elif kind == 0:
         rgba = ImageOps.contain(rgba, size, Image.Resampling.LANCZOS)
     canvas = Image.new("RGB", size, "black")
     canvas.paste(rgba, ((size[0]-rgba.width)//2, (size[1]-rgba.height)//2), rgba)
     out = io.BytesIO()
-    canvas.save(out, "JPEG", quality=92, subsampling=2, optimize=True, progressive=False)
+    quality = 88 if kind == 0 and size == (368, 272) else 92
+    canvas.save(out, "JPEG", quality=quality, subsampling=2, optimize=True, progressive=False)
     return out.getvalue()
 
 
@@ -55,11 +63,11 @@ def pack(path, files, size, kind):
                 sources=[f.name for f in files])
 
 
-def prepare(car_dir, design, root):
+def prepare(car_dir, design, root, mr2_medium=False):
     car = sorted(car_dir.rglob("*.jpg"), key=natural)
     if not 1 <= len(car) <= 1440:
         raise ValueError("Expected 1..1440 car frames")
-    groups = [("cars/frames.carpack", car[:1]+car[:0:-1], (360, 250))]
+    groups = [("cars/frames.carpack", car[:1]+car[:0:-1], (368, 272) if mr2_medium else (360, 250))]
     if design:
         obd = design / "obd"
         wheel = [obd / "轮毂/x" / f"1.120.{n}.png" for n in range(1, 361)]
@@ -84,5 +92,6 @@ if __name__ == "__main__":
     p.add_argument("--car", type=Path, required=True)
     p.add_argument("--design", type=Path, help="Extracted design root. Omit for a car-only replacement.")
     p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--mr2-medium", action="store_true", help="Pre-size the 448x368 MR2 sequence to 121%%")
     args = p.parse_args()
-    prepare(args.car, args.design, args.output)
+    prepare(args.car, args.design, args.output, args.mr2_medium)

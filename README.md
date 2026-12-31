@@ -32,6 +32,26 @@ python tools/prepare_obd_material.py --car assets/source/obd-mr2-2026-11-04/car 
 
 生成的 `card` 目录对应卡根目录，同级 `card.json` 记录帧序及 SHA-256。仅换车时省略 `--design` 并指定新输出目录，只需更换车辆包。固件构建不再传入素材包。
 
+当前 MR2 中等尺寸版本使用 448×368 原图，在电脑端等比例缩至约 121% 的原展示尺寸并去掉顶部黑边，输出 368×272 JPEG。设备按原像素显示，不在播放时做缩放。其它车型默认仍输出 360×250。重新生成当前车辆包可以使用以下命令：
+
+```powershell
+python tools/prepare_obd_material.py --car assets/source/obd-mr2-2026-11-04/car --mr2-medium --output artifacts/obd-auto-121/card
+```
+
+持续旋转时，串口约每 3 秒报告一次 `car UI frames`、统计时长、SD 读取含 CRC 的平均耗时和 JPEG 平均解码耗时。帧数表示 LVGL 接收的新车辆帧数，面板实际刷新率需要另外测量。
+
+### 通过 USB 安装到板载 SD 卡
+
+使用带安装功能的 1.75-B 固件、可写的 FAT 卡和带 pyserial、esptool 的 Python 环境。先枚举串口，核对实测设备身份，将本次确认的端口和 MAC 分别赋给 `$port` 和 `$mac`。关闭串口监视器后执行以下命令，输出记录使用新文件名。
+
+```powershell
+python tools/install_obd_sd_material.py --port $port --expected-mac $mac --root artifacts/obd-sd-dashboard/card --output artifacts/obd-install.json
+```
+
+默认安装四个包。可用 `--only car` 单独换车，或用 `--only wheel gauge perfect` 更新仪表。工具先核对本地清单、包头、帧索引和分帧 CRC，然后复位设备并在素材打开前通过 USB 握手。正常连接电脑启动时，固件会等待约 1 秒。安装期间界面尚未启动，请保持供电。
+
+每个文件独立提交。设备将分块数据写入同目录的 `.obdpart` 临时文件，同步并关闭后重新打开，核对索引和完整 SHA-256。成功后才改名为正式文件，旧包保留一份 `.obdprev`。若两次改名之间掉电，启动时会尝试恢复旧包。传输中断后，已完成的文件仍然有效，未完成的临时文件不会参与播放。可根据输出记录用 `--only` 重传剩余文件。安装结束后重新启动，检查 `obd_sd` 日志中的各文件帧数以及 `UI ready`。
+
 从 SETTINGS 选择 RPM，左右滑动切换数字与轮毂仪表，单击打开 SETTINGS。长按 1 秒编辑 Perfect，点选数字后上下滑动逐位调整，再长按 1 秒保存并返回原仪表。车辆页的左右滑动保留给 Auto 和 Touch。
 
 ## 开发入口

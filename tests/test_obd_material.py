@@ -19,6 +19,10 @@ class MaterialPackTest(unittest.TestCase):
             ("cars/frames.carpack", 720, 360, 250), ("obd/wheel.bin", 360, 320, 320),
             ("obd/gauge.bin", 49, 466, 466), ("obd/perfect.bin", 33, 466, 466)
         ]):
+            if kind and set(manifest) == {"cars/frames.carpack"}:
+                continue
+            if not kind and os.environ.get("OBD_MR2_MEDIUM") == "1":
+                w, h = 368, 272
             data = (root / name).read_bytes()
             self.assertEqual(hashlib.sha256(data).hexdigest(), manifest[name]["sha256"])
             if kind == 0:

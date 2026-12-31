@@ -1,9 +1,11 @@
+#include "sd_install.hpp"
 #include "material.hpp"
 #include "bsp/esp-bsp.h"
 #include "esp_heap_caps.h"
 #include "esp_jpeg_dec.h"
 #include "esp_log.h"
 #include "esp_rom_crc.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "miniz.h"
@@ -46,8 +48,12 @@ Stream streams[] = {
 portMUX_TYPE guard = portMUX_INITIALIZER_UNLOCKED;
 TaskHandle_t worker;
 jpeg_dec_handle_t decoder;
+// Only decode_task touches this workspace. The ROM convenience wrapper would
+// put the ~11 KiB inflater on a task stack shared with SD and decoder calls.
+tinfl_decompressor *inflater;
 uint8_t *input;
 unsigned max_input;
+unsigned car_publications;
 
 uint8_t *allocate(size_t size) {
     return static_cast<uint8_t *>(heap_caps_aligned_alloc(16, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
@@ -61,14 +67,15 @@ void close_stream(Stream &s) {
     s.entries = nullptr;
     s.pixels[0] = s.pixels[1] = nullptr;
 }
-bool open_stream(Stream &s, unsigned kind) {
+bool read_index(Stream &s, unsigned kind, unsigned &capacity) {
     s.file = fopen(s.path, "rb");
     if (!s.file) return false;
     setvbuf(s.file, nullptr, _IONBF, 0);
     Header h;
     if (fread(&h, sizeof(h), 1, s.file) != 1 || memcmp(h.magic, "OBDSD001", 8) ||
         h.kind != kind || !h.count || h.count > 1440 || (s.expected && h.count != s.expected) ||
-        h.width != s.width || h.height != s.height) return false;
+        ((h.width != s.width || h.height != s.height) &&
+         !(kind == 0 && h.width == 368 && h.height == 272))) return false;
     const size_t table = h.count * sizeof(Entry);
     s.entries = reinterpret_cast<Entry *>(allocate(table));
     if (!s.entries || fread(s.entries, table, 1, s.file) != 1 ||
@@ -78,10 +85,17 @@ bool open_stream(Stream &s, unsigned kind) {
     for (unsigned i = 0; i < h.count; ++i) {
         const auto &e = s.entries[i];
         if (e.offset != end || !e.size || e.size > 524288) return false;
-        max_input = std::max(max_input, unsigned(e.size));
+        capacity = std::max(capacity, unsigned(e.size));
         end += e.size;
     }
     if (end != h.bytes) return false;
+    s.count = h.count;
+    s.width = h.width;
+    s.height = h.height;
+    return true;
+}
+bool open_stream(Stream &s, unsigned kind) {
+    if (!read_index(s, kind, max_input)) return false;
     const bool alpha = kind >= 2;
     for (unsigned i = 0; i < 2; ++i) {
         auto &image = s.frames[i];
@@ -96,18 +110,23 @@ bool open_stream(Stream &s, unsigned kind) {
         if (!s.pixels[i]) return false;
         image.data = s.pixels[i];
     }
-    s.count = h.count;
     ESP_LOGI(tag, "%s: %u frames", s.path, s.count);
     return true;
 }
-bool decode(Stream &s, unsigned index, unsigned slot) {
+bool decode(Stream &s, unsigned index, unsigned slot, int64_t &read_done) {
     const Entry &e = s.entries[index];
     if (fseek(s.file, e.offset, SEEK_SET) || fread(input, 1, e.size, s.file) != e.size ||
         esp_rom_crc32_le(0, input, e.size) != e.crc) return false;
+    read_done = esp_timer_get_time();
     auto &image = s.frames[slot];
-    if (image.header.cf == LV_COLOR_FORMAT_ARGB8888)
-        return tinfl_decompress_mem_to_mem(s.pixels[slot], image.data_size, input, e.size,
-                                          TINFL_FLAG_PARSE_ZLIB_HEADER) == image.data_size;
+    if (image.header.cf == LV_COLOR_FORMAT_ARGB8888) {
+        tinfl_init(inflater);
+        size_t in_size = e.size, out_size = image.data_size;
+        const auto status = tinfl_decompress(inflater, input, &in_size, s.pixels[slot],
+            s.pixels[slot], &out_size,
+            TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+        return status == TINFL_STATUS_DONE && in_size == e.size && out_size == image.data_size;
+    }
     jpeg_dec_io_t io = {};
     io.inbuf = input;
     io.inbuf_len = e.size;
@@ -121,6 +140,9 @@ bool decode(Stream &s, unsigned index, unsigned slot) {
            jpeg_dec_process(decoder, &io) == JPEG_ERR_OK;
 }
 void decode_task(void *) {
+    bool gauge_reported = false;
+    int64_t window = 0, last = 0, read_us = 0, jpeg_us = 0;
+    unsigned samples = 0, baseline = 0;
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         for (auto &s : streams) {
@@ -129,16 +151,56 @@ void decode_task(void *) {
             const bool pending = !s.ready && index != s.completed;
             portEXIT_CRITICAL(&guard);
             if (!pending) continue;
-            const bool ok = decode(s, index, slot);
+            const auto start = esp_timer_get_time();
+            int64_t read_done = 0;
+            const bool ok = decode(s, index, slot, read_done);
             if (!ok) ESP_LOGE(tag, "Read/decode failed: %s frame %u", s.path, index);
+            if (ok && !gauge_reported && &s == &streams[static_cast<unsigned>(Media::Gauge)]) {
+                gauge_reported = true;
+                ESP_LOGI(tag, "First RPM gauge decoded: frame=%u, decoder stack minimum free=%u",
+                         index, unsigned(uxTaskGetStackHighWaterMark(nullptr)));
+            }
             portENTER_CRITICAL(&guard);
             s.completed = index;
             s.ready = ok;
             s.failed = !ok;
+            const unsigned shown = car_publications;
             portEXIT_CRITICAL(&guard);
+            if (ok && &s == &streams[0]) {
+                const auto end = esp_timer_get_time();
+                if (!window || start - last > 500000) {
+                    window = start;
+                    baseline = shown;
+                    samples = 0;
+                    read_us = jpeg_us = 0;
+                }
+                last = end;
+                read_us += read_done - start;
+                jpeg_us += end - read_done;
+                ++samples;
+                if (end - window >= 3000000) {
+                    ESP_LOGI(tag, "car UI frames=%u interval_ms=%u mean_sd_crc_us=%u mean_jpeg_us=%u",
+                             shown - baseline, unsigned((end-window)/1000),
+                             unsigned(read_us/samples), unsigned(jpeg_us/samples));
+                    window = 0;
+                }
+            }
         }
     }
 }
+}
+
+const char *pack_path(unsigned kind) {
+    return kind < 4 ? streams[kind].path : nullptr;
+}
+bool inspect_pack(const char *path, unsigned kind) {
+    if (!pack_path(kind)) return false;
+    const auto &spec = streams[kind];
+    Stream staged{path, spec.width, spec.height, spec.expected};
+    unsigned capacity = 0;
+    const bool valid = read_index(staged, kind, capacity);
+    close_stream(staged);
+    return valid;
 }
 
 bool init_material() {
@@ -146,6 +208,7 @@ bool init_material() {
         ESP_LOGE(tag, "SD mount failed");
         return false;
     }
+    sd_install_window();
     unsigned kind = 0;
     for (auto &s : streams) {
         if (!open_stream(s, kind++)) {
@@ -156,14 +219,21 @@ bool init_material() {
     jpeg_dec_config_t config = DEFAULT_JPEG_DEC_CONFIG();
     config.output_type = JPEG_PIXEL_FORMAT_RGB565_LE;
     input = max_input ? allocate(max_input) : nullptr;
-    if (!input || jpeg_dec_open(&config, &decoder) != JPEG_ERR_OK ||
+    const bool needs_inflater = frame_count(Media::Gauge) || frame_count(Media::Perfect);
+    if (needs_inflater)
+        inflater = reinterpret_cast<tinfl_decompressor *>(allocate(sizeof(tinfl_decompressor)));
+    // Warm the initial gauge in the existing back buffer before the first RPM tap.
+    if (frame_count(Media::Gauge)) streams[static_cast<unsigned>(Media::Gauge)].requested = 0;
+    if (!input || (needs_inflater && !inflater) || jpeg_dec_open(&config, &decoder) != JPEG_ERR_OK ||
         xTaskCreatePinnedToCore(decode_task, "obd_sd", 12288, nullptr, 3, &worker, 1) != pdPASS) {
         if (decoder) jpeg_dec_close(decoder);
         heap_caps_free(input);
+        heap_caps_free(inflater);
         for (auto &s : streams) close_stream(s);
         ESP_LOGE(tag, "SD decoder unavailable");
         return false;
     }
+    if (frame_count(Media::Gauge)) xTaskNotifyGive(worker);
     return true;
 }
 unsigned frame_count(Media media) { return streams[static_cast<unsigned>(media)].count; }
@@ -184,6 +254,7 @@ bool present_material(lv_obj_t *image, Media media, unsigned index) {
         portENTER_CRITICAL(&guard);
         s.back = 1-slot;
         s.ready = false;
+        if (media == Media::Car) ++car_publications;
         portEXIT_CRITICAL(&guard);
     }
     if (pending) xTaskNotifyGive(worker);

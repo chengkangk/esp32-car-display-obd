@@ -14,6 +14,8 @@ extern "C" void app_main() {
     app::start_network();
     bsp_display_cfg_t display = {};
     display.lv_adapter_cfg = ESP_LV_ADAPTER_DEFAULT_CONFIG();
+    // RPM redraws use nested LVGL layers for scaled labels and alpha images.
+    display.lv_adapter_cfg.task_stack_size = 16 * 1024;
     // Keep the CO5300 in its native address window. The flush callback rotates
     // the pixels and draw rectangle together before each transfer.
     display.rotation = ESP_LV_ADAPTER_ROTATE_0;

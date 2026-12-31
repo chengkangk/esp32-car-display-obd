@@ -13,8 +13,8 @@ namespace app {
 namespace {
 constexpr uint32_t background = 0x000000, muted = 0x9b4300, accent = 0xff7200;
 constexpr int screen_size = 466, screen_radius = screen_size / 2;
-constexpr int model_width = 360, model_height = 250;
-constexpr int content_radius = screen_radius - 12;
+constexpr int model_width = 368, model_height = 272;
+constexpr int content_radius = screen_radius - 4;
 constexpr int model_half_width = model_width / 2, model_half_height = model_height / 2;
 static_assert(model_half_width * model_half_width + model_half_height * model_half_height <=
               content_radius * content_radius, "The full centered car frame must fit the round viewport");
@@ -114,9 +114,13 @@ void set_wheel(bool enabled) {
     wheel = enabled;
     lv_obj_set_flag(digital_group, LV_OBJ_FLAG_HIDDEN, enabled);
     lv_obj_set_flag(wheel_group, LV_OBJ_FLAG_HIDDEN, !enabled);
+    lv_obj_set_flag(dashboard_image, LV_OBJ_FLAG_HIDDEN, !enabled);
     frame_at = 0;
 }
 void create_instruments(lv_obj_t *dashboard, lv_obj_t *editor) {
+    // The opaque 320x320 JPEG corners intersect the ring. Paint the wheel
+    // first so the original transparent gauge and its glow stay above it.
+    dashboard_image = picture(dashboard, 0, 0);
     gauge = picture(dashboard, 0, 0);
     digital_group = group(dashboard);
     rpm_label = large_text(digital_group, "--", 233, 142, 400);
@@ -128,7 +132,6 @@ void create_instruments(lv_obj_t *dashboard, lv_obj_t *editor) {
     icon(digital_group, Icon::Coolant, 320, 350, 40);
 
     wheel_group = group(dashboard);
-    dashboard_image = picture(wheel_group, 0, 0);
     wheel_rpm = large_text(wheel_group, "--", 232, 419, 225);
     icon(wheel_group, Icon::Engine, 307, 419, 24);
     icon(wheel_group, Icon::Rpm, 340, 412, 40);
@@ -747,6 +750,7 @@ void create_ui() {
     auto *model = pages[0], *settings = pages[1], *dashboard = pages[2], *editor = pages[3], *network = pages[4];
     lv_obj_set_style_bg_color(model, lv_color_black(), 0);
     lv_obj_set_style_bg_opa(model, LV_OPA_COVER, 0);
+    // Both supported car packs are sized offline; keep playback at native scale.
     model_image = picture(model, 0, 0);
     model_error = label(model, "Check SD card: /cars/frames.carpack", 0, 220, &lv_font_montserrat_16, accent);
     lv_obj_set_flag(model_error, LV_OBJ_FLAG_HIDDEN, car_frame_count() > 0);

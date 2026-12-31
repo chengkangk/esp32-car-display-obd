@@ -1,0 +1,4 @@
+interface:
+  display_name: "OBD 素材选择与烧录"
+  short_description: "为 1.75-B 选择车辆素材，按需烧录固件、写入 SD 卡并回读校验"
+  default_prompt: "使用 $obd-material-flash 列出可用车辆供我选择，选定后只更新 OBD 车辆包并回读校验。"
