@@ -3,6 +3,7 @@
 #include "material.hpp"
 #include "TouchControl.hpp"
 #include "lvgl.h"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
@@ -22,13 +23,11 @@ Page page = Page::Model;
 Page settings_origin = Page::Model;
 lv_obj_t *pages[5];
 lv_obj_t *rpm_label, *speed_label, *temperature, *status;
-lv_obj_t *digits[4], *digit_values[4], *editor_current, *editor_hint, *editor_roller;
-constexpr int digit_left = 73, digit_stride = 80, digit_width = 76, digit_height = 88;
-constexpr int digit_center_y = 236;
-const lv_font_t *const digit_font = &lv_font_montserrat_28;
-unsigned roller_column = 4, roller_value = 0;
-lv_obj_t *rpm_marker, *effect;
-lv_obj_t *model_lines[12], *dash_lines[12];
+lv_obj_t *digit_values[4], *editor_hint, *arrow_up, *arrow_down;
+lv_obj_t *digital_group, *wheel_group, *wheel_rpm, *gauge, *effect, *model_error;
+constexpr int digit_start = 149, digit_stride = 56;
+bool wheel = false;
+float wheel_phase = 0, wheel_speed = 0;
 lv_obj_t *mode_buttons[3], *brightness_slider, *brightness_label;
 lv_obj_t *wifi_status, *wifi_choices, *wifi_switch, *wifi_refresh, *wifi_spinner;
 lv_obj_t *wifi_network_rows, *wifi_password_page, *wifi_password_title, *wifi_password;
@@ -38,7 +37,6 @@ bool network_for_rpm = false, wifi_switch_pending = false;
 char wifi_selected_ssid[33];
 Page wifi_return_page = Page::Model;
 lv_obj_t *model_image = nullptr, *dashboard_image = nullptr;
-lv_point_precise_t model_points[12][2], dash_points[12][2];
 View view;
 bool send(Action action, int value);
 bool automatic = false, auto_running = false, rpm_mode = false, holding = false, moved = false, consumed = false;
@@ -48,9 +46,7 @@ int last_x = 0, drag_pixels = 0;
 ObdTouchInertia inertia;
 ObdAutoControl auto_control;
 obd::Millis pressed_at = 0, frame_at = 0;
-unsigned frame = 0;
 unsigned model_frame = 0;
-float model_angle = 0;
 
 lv_obj_t *label(lv_obj_t *parent, const char *text, int x, int y,
                 const lv_font_t *font = &lv_font_montserrat_16, uint32_t color = 0xffffff) {
@@ -62,175 +58,93 @@ lv_obj_t *label(lv_obj_t *parent, const char *text, int x, int y,
     return obj;
 }
 
-constexpr uint32_t gauge_orange = 0xff6700, gauge_amber = 0xffaf00, gauge_white = 0xffffff;
-constexpr uint32_t gauge_brown = 0x9d4000, gauge_red = 0xff0000;
-constexpr uint32_t gauge_pink = 0xff9191, gauge_dark_red = 0x830000;
-constexpr uint32_t gauge_palette[] = {
-    gauge_orange, gauge_orange, gauge_orange, gauge_orange, gauge_orange,
-    gauge_orange, gauge_orange, gauge_orange, gauge_orange, gauge_orange,
-    gauge_orange, gauge_orange, gauge_orange, gauge_orange, gauge_orange,
-    gauge_orange, gauge_orange, gauge_orange, gauge_orange, gauge_orange,
-    gauge_orange, gauge_orange, gauge_amber, gauge_amber, gauge_white, gauge_white,
-    gauge_amber, gauge_amber, gauge_amber, gauge_brown, gauge_brown, gauge_brown, gauge_brown,
-    gauge_orange, gauge_orange, gauge_red, gauge_red, gauge_red, gauge_red, gauge_red, gauge_red, gauge_red,
-    gauge_pink, gauge_white, gauge_white, gauge_pink,
-    gauge_dark_red, gauge_dark_red, gauge_dark_red, gauge_dark_red, gauge_dark_red,
-};
-static_assert(sizeof(gauge_palette) / sizeof(gauge_palette[0]) == obd::kGaugeCells);
-constexpr int gauge_last_cell = obd::kGaugeCells - 1;
-constexpr int gauge_ticks[] = {5, 10, 15, 20, 25, 30, 35, 40, 45};
-constexpr int perfect_display_cell = gauge_ticks[5];
-constexpr int gauge_radius = 211, cell_size = 18;
-constexpr float radians_per_degree = 0.017453293f;
+enum class Icon { Engine, Rpm, Speed, Coolant, Up, Down };
+extern const uint8_t engine_data[] asm("_binary_obd_engine_start");
+extern const uint8_t rpm_data[] asm("_binary_obd_rpm_start");
+extern const uint8_t speed_data[] asm("_binary_obd_speed_start");
+extern const uint8_t coolant_data[] asm("_binary_obd_coolant_start");
+extern const uint8_t up_data[] asm("_binary_obd_up_start");
+extern const uint8_t down_data[] asm("_binary_obd_down_start");
 
-float gauge_angle(int cell) {
-    return 132.0f + cell * (276.0f / gauge_last_cell);
+lv_obj_t *picture(lv_obj_t *parent, int x, int y) {
+    auto *obj = lv_image_create(parent);
+    lv_obj_remove_flag(obj, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_align(obj, LV_ALIGN_CENTER, x, y);
+    return obj;
 }
-
-template <size_t N>
-lv_obj_t *stroke(lv_obj_t *parent, const lv_point_precise_t (&points)[N], int width,
-                 uint32_t color, bool rounded = true) {
-    auto *line = lv_line_create(parent);
-    lv_obj_remove_style_all(line);
-    lv_obj_set_style_line_width(line, width, 0);
-    lv_obj_set_style_line_color(line, lv_color_hex(color), 0);
-    lv_obj_set_style_line_rounded(line, rounded, 0);
-    lv_line_set_points(line, points, N);
-    return line;
-}
-
-void gauge_stroke(lv_obj_t *parent, lv_point_precise_t (&points)[2], int cell,
-                  int inner, int outer, int width, uint32_t color, bool rounded) {
-    const float angle = gauge_angle(cell) * radians_per_degree;
-    const float x = std::cos(angle), y = std::sin(angle);
-    const int x1 = std::lround(inner * x), x2 = std::lround(outer * x);
-    const int y1 = std::lround(inner * y), y2 = std::lround(outer * y);
-    const int left = x1 < x2 ? x1 : x2, top = y1 < y2 ? y1 : y2;
-    points[0] = {static_cast<lv_value_precise_t>(x1 - left), static_cast<lv_value_precise_t>(y1 - top)};
-    points[1] = {static_cast<lv_value_precise_t>(x2 - left), static_cast<lv_value_precise_t>(y2 - top)};
-    auto *line = stroke(parent, points, width, color, rounded);
-    lv_obj_set_size(line, std::abs(x2 - x1) + 1, std::abs(y2 - y1) + 1);
-    lv_obj_set_pos(line, screen_radius + left, screen_radius + top);
-}
-
-void position_marker(lv_obj_t *marker, int cell, uint32_t glow) {
-    const float degrees = gauge_angle(cell);
-    const float angle = degrees * radians_per_degree;
-    lv_obj_set_pos(marker, screen_radius + std::lround(gauge_radius * std::cos(angle)) - cell_size / 2,
-                   screen_radius + std::lround(gauge_radius * std::sin(angle)) - cell_size / 2);
-    lv_obj_set_style_transform_rotation(marker, std::lround((degrees - 270.0f) * 10), 0);
-    lv_obj_set_style_shadow_color(marker, lv_color_hex(glow), 0);
-}
-
-lv_obj_t *gauge_marker(lv_obj_t *parent) {
-    auto *marker = lv_obj_create(parent);
-    lv_obj_remove_style_all(marker);
-    lv_obj_remove_flag(marker, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_remove_flag(marker, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(marker, cell_size, cell_size);
-    lv_obj_set_style_bg_color(marker, lv_color_white(), 0);
-    lv_obj_set_style_bg_opa(marker, LV_OPA_COVER, 0);
-    lv_obj_set_style_shadow_width(marker, 12, 0);
-    lv_obj_set_style_shadow_spread(marker, 2, 0);
-    lv_obj_set_style_shadow_opa(marker, LV_OPA_COVER, 0);
-    lv_obj_set_style_transform_pivot_x(marker, cell_size / 2, 0);
-    lv_obj_set_style_transform_pivot_y(marker, cell_size / 2, 0);
-    return marker;
-}
-
-void create_gauge(lv_obj_t *dashboard) {
-    static lv_point_precise_t segments[obd::kGaugeCells][2];
-    static lv_point_precise_t ticks[sizeof(gauge_ticks) / sizeof(gauge_ticks[0])][2];
-    for (unsigned i = 0; i < obd::kGaugeCells; ++i) {
-        gauge_stroke(dashboard, segments[i], i, gauge_radius - cell_size / 2,
-                     gauge_radius + cell_size / 2, cell_size, gauge_palette[i], false);
+lv_obj_t *icon(lv_obj_t *parent, Icon id, int x, int y, int width) {
+    struct Asset { const uint8_t *data; unsigned w, h; };
+    static const Asset assets[] = {{engine_data,83,62}, {rpm_data,98,47}, {speed_data,101,27},
+                                   {coolant_data,76,73}, {up_data,32,24}, {down_data,32,24}};
+    static lv_image_dsc_t images[6] = {};
+    const unsigned i = static_cast<unsigned>(id);
+    auto &img = images[i];
+    const auto &src = assets[i];
+    if (!img.data) {
+        img.header.magic = LV_IMAGE_HEADER_MAGIC;
+        img.header.cf = LV_COLOR_FORMAT_ARGB8888;
+        img.header.w = src.w;
+        img.header.h = src.h;
+        img.header.stride = src.w * 4;
+        img.data_size = src.w * src.h * 4;
+        img.data = src.data;
     }
-    for (unsigned i = 0; i < sizeof(gauge_ticks) / sizeof(gauge_ticks[0]); ++i)
-        gauge_stroke(dashboard, ticks[i], gauge_ticks[i], 186, 197, 3, gauge_white, true);
-
-    position_marker(gauge_marker(dashboard), perfect_display_cell, gauge_orange);
-    rpm_marker = gauge_marker(dashboard);
-    lv_obj_add_flag(rpm_marker, LV_OBJ_FLAG_HIDDEN);
+    auto *obj = picture(parent, x - screen_radius, y - screen_radius);
+    lv_image_set_src(obj, &img);
+    lv_image_set_scale(obj, width * 256 / src.w);
+    return obj;
 }
-
-void update_gauge(const obd::Snapshot &snapshot) {
-    static int last_cell = -1;
-    int cell = -1;
-    if (snapshot.data.rpm.valid) {
-        // Keep the existing zero, Perfect and full-scale RPM values while aligning
-        // the visual target to the sixth tick in the reference layout.
-        const float position = snapshot.gauge_position;
-        constexpr int perfect = obd::kPerfectCell;
-        cell = position <= perfect
-            ? std::lround(position * perfect_display_cell / perfect)
-            : perfect_display_cell + std::lround((position - perfect) *
-                  (gauge_last_cell - perfect_display_cell) / (gauge_last_cell - perfect));
-    }
-    if (cell == last_cell) return;
-    last_cell = cell;
-    if (cell < 0 || cell == perfect_display_cell) {
-        lv_obj_add_flag(rpm_marker, LV_OBJ_FLAG_HIDDEN);
-        return;
-    }
-    position_marker(rpm_marker, cell, cell > perfect_display_cell ? gauge_red : gauge_orange);
-    lv_obj_remove_flag(rpm_marker, LV_OBJ_FLAG_HIDDEN);
+lv_obj_t *group(lv_obj_t *parent) {
+    auto *obj = lv_obj_create(parent);
+    lv_obj_remove_style_all(obj);
+    lv_obj_set_size(obj, screen_size, screen_size);
+    lv_obj_remove_flag(obj, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
+    return obj;
 }
-
-lv_obj_t *dashboard_icon(lv_obj_t *parent, int x, int y, int width, int height) {
-    auto *icon = lv_obj_create(parent);
-    lv_obj_remove_style_all(icon);
-    lv_obj_remove_flag(icon, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_remove_flag(icon, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(icon, width, height);
-    lv_obj_set_pos(icon, x, y);
-    return icon;
+lv_obj_t *large_text(lv_obj_t *parent, const char *text, int x, int y, int scale) {
+    auto *obj = label(parent, text, 0, 0, &lv_font_montserrat_48);
+    lv_obj_align(obj, LV_ALIGN_CENTER, x - screen_radius, y - screen_radius);
+    lv_obj_set_style_transform_pivot_x(obj, lv_pct(50), 0);
+    lv_obj_set_style_transform_pivot_y(obj, lv_pct(50), 0);
+    lv_obj_set_style_transform_scale(obj, scale, 0);
+    return obj;
 }
+void set_wheel(bool enabled) {
+    wheel = enabled;
+    lv_obj_set_flag(digital_group, LV_OBJ_FLAG_HIDDEN, enabled);
+    lv_obj_set_flag(wheel_group, LV_OBJ_FLAG_HIDDEN, !enabled);
+    frame_at = 0;
+}
+void create_instruments(lv_obj_t *dashboard, lv_obj_t *editor) {
+    gauge = picture(dashboard, 0, 0);
+    digital_group = group(dashboard);
+    rpm_label = large_text(digital_group, "--", 233, 142, 400);
+    icon(digital_group, Icon::Engine, 191, 220, 60);
+    icon(digital_group, Icon::Rpm, 276, 223, 78);
+    speed_label = large_text(digital_group, "--", 167, 309, 198);
+    temperature = large_text(digital_group, "--", 321, 309, 198);
+    icon(digital_group, Icon::Speed, 167, 355, 88);
+    icon(digital_group, Icon::Coolant, 320, 350, 40);
 
-void create_dashboard_readouts(lv_obj_t *dashboard) {
-    constexpr uint32_t coolant_blue = 0x00bcff;
-    rpm_label = label(dashboard, "--", 0, 85, &lv_font_montserrat_48);
-    label(dashboard, "RPM", 9, 142, &lv_font_montserrat_20);
-    auto *engine = dashboard_icon(dashboard, 191, 143, 27, 20);
-    static constexpr lv_point_precise_t engine_body[] = {{8, 10}, {18, 10}};
-    static constexpr lv_point_precise_t engine_sump[] = {{11, 14}, {20, 14}};
-    static constexpr lv_point_precise_t engine_top[] = {{9, 2}, {16, 2}, {13, 2}, {13, 6}};
-    static constexpr lv_point_precise_t engine_left[] = {{2, 7}, {2, 13}, {2, 10}, {7, 10}};
-    static constexpr lv_point_precise_t engine_right[] = {{18, 11}, {24, 11}, {24, 7}, {24, 15}};
-    stroke(engine, engine_body, 10, gauge_orange, false);
-    stroke(engine, engine_sump, 5, gauge_orange, false);
-    stroke(engine, engine_top, 2, gauge_orange);
-    stroke(engine, engine_left, 2, gauge_orange);
-    stroke(engine, engine_right, 3, gauge_orange);
+    wheel_group = group(dashboard);
+    dashboard_image = picture(wheel_group, 0, 0);
+    wheel_rpm = large_text(wheel_group, "--", 232, 419, 225);
+    icon(wheel_group, Icon::Engine, 307, 419, 24);
+    icon(wheel_group, Icon::Rpm, 340, 412, 40);
+    set_wheel(false);
+    status = label(dashboard, "", 0, 378, &lv_font_montserrat_16, accent);
+    effect = picture(dashboard, 0, 0);
+    lv_obj_add_flag(effect, LV_OBJ_FLAG_HIDDEN);
 
-    speed_label = label(dashboard, "--", -73, 311, &lv_font_montserrat_28);
-    label(dashboard, "km/h", -54, 354, &lv_font_montserrat_16);
-    auto *speedometer = dashboard_icon(dashboard, 115, 352, 36, 24);
-    static constexpr lv_point_precise_t speed_dial[] = {
-        {3, 18}, {4, 13}, {6, 9}, {10, 5}, {14, 3}, {18, 3}, {22, 3},
-        {26, 5}, {30, 9}, {32, 13}, {33, 18},
-    };
-    static constexpr lv_point_precise_t speed_needle[] = {{18, 18}, {28, 5}};
-    stroke(speedometer, speed_dial, 4, gauge_orange);
-    stroke(speedometer, speed_needle, 3, gauge_orange);
-
-    temperature = label(dashboard, "--", 73, 311, &lv_font_montserrat_28);
-    auto *coolant = dashboard_icon(dashboard, 291, 351, 30, 32);
-    static constexpr lv_point_precise_t thermometer[] = {
-        {12, 18}, {12, 4}, {13, 2}, {15, 2}, {16, 4}, {16, 18},
-        {19, 20}, {19, 23}, {17, 25}, {14, 26}, {11, 25}, {9, 23}, {9, 20}, {12, 18},
-    };
-    static constexpr lv_point_precise_t mercury[] = {{14, 7}, {14, 22}};
-    static constexpr lv_point_precise_t waves[] = {
-        {2, 28}, {5, 30}, {8, 28}, {11, 30}, {14, 28},
-        {17, 30}, {20, 28}, {23, 30}, {26, 28}, {28, 29},
-    };
-    static constexpr lv_point_precise_t temperature_ticks[][2] = {
-        {{18, 6}, {21, 6}}, {{18, 10}, {21, 10}}, {{18, 14}, {21, 14}},
-    };
-    stroke(coolant, thermometer, 2, coolant_blue);
-    stroke(coolant, mercury, 2, coolant_blue);
-    stroke(coolant, waves, 2, coolant_blue);
-    for (const auto &tick : temperature_ticks) stroke(coolant, tick, 1, coolant_blue);
+    for (int i = 0; i < 4; ++i)
+        digit_values[i] = large_text(editor, "0", digit_start + i * digit_stride, 128, 400);
+    arrow_up = icon(editor, Icon::Up, digit_start, 72, 32);
+    arrow_down = icon(editor, Icon::Down, digit_start, 184, 32);
+    icon(editor, Icon::Engine, 176, 251, 83);
+    icon(editor, Icon::Rpm, 294, 254, 98);
+    large_text(editor, "SET", 233, 354, 430);
+    editor_hint = label(editor, "", 0, 404, &lv_font_montserrat_16, accent);
 }
 
 void close_wifi_password() {
@@ -249,7 +163,7 @@ void show(Page next) {
         wifi_switch_pending = false;
     }
     page = next;
-    if (changed && next == Page::Editor) roller_column = 4;
+    if (changed) frame_at = 0;
     if (changed && next == Page::Network) wifi_scan_on_entry = true;
     for (unsigned i = 0; i < 5; ++i) {
         if (i == static_cast<unsigned>(page)) lv_obj_remove_flag(pages[i], LV_OBJ_FLAG_HIDDEN);
@@ -262,9 +176,7 @@ void show(Page next) {
 void step_model(int32_t frames) {
     if (!frames) return;
     const unsigned count = car_frame_count() ? car_frame_count() : 720;
-    constexpr float turn = 6.2831853f;
     model_frame = touch_frame_step(model_frame, frames, count);
-    model_angle = static_cast<float>(model_frame) * turn / count;
 }
 void update_mode_buttons() {
     for (int i = 0; i < 3; ++i) {
@@ -283,6 +195,7 @@ void select_mode(lv_event_t *event) {
         return;
     }
     if (choice == 2) {
+        if (!rpm_mode) set_wheel(false);
         rpm_mode = true;
         auto_running = false;
         WifiList latest;
@@ -361,7 +274,23 @@ void touch(lv_event_t *event) {
             step_model(frames);
         }
         break;
-    case LV_EVENT_RELEASED:
+    case LV_EVENT_RELEASED: {
+        const int dx = point.x - pressed.x, dy = point.y - pressed.y;
+        if (std::abs(dx) >= 8 || std::abs(dy) >= 8) moved = true;
+        if (holding && !consumed && page == Page::Dashboard &&
+            std::abs(dx) >= 44 && std::abs(dx) > std::abs(dy)) {
+            set_wheel(!wheel);
+            consumed = true;
+        }
+        if (holding && !consumed && page == Page::Editor) {
+            const int column = (pressed.x - digit_start + digit_stride / 2);
+            if (!moved && column >= 0 && column < 4 * digit_stride &&
+                pressed.y >= 64 && pressed.y <= 192)
+                send(Action::SelectDigit, column / digit_stride);
+            if (std::abs(dy) >= 24 && std::abs(dy) > std::abs(dx))
+                send(Action::AdjustDigit, dy < 0 ? 1 : -1);
+        }
+
         if (page == Page::Model && automatic && holding && !moved && !consumed) {
             auto_running = !auto_running;
             auto_control.reset(lv_tick_get());
@@ -379,38 +308,9 @@ void touch(lv_event_t *event) {
         }
         holding = false;
         break;
+    }
     case LV_EVENT_PRESS_LOST: holding = false; inertia.cancel(); break;
     default: break;
-    }
-}
-void make_car(lv_obj_t *parent, lv_obj_t **lines, bool dashboard) {
-    for (unsigned i = 0; i < 12; ++i) {
-        lines[i] = lv_line_create(parent);
-        lv_obj_set_pos(lines[i], 0, 0);
-        lv_obj_set_style_line_color(lines[i], lv_color_hex(dashboard ? accent : 0xc1d7e9), 0);
-        lv_obj_set_style_line_width(lines[i], 2, 0);
-    }
-}
-void draw_car(lv_obj_t **lines, lv_point_precise_t points[][2], float angle, bool dashboard) {
-    // Procedural geometry is a replaceable asset placeholder, not the final car.
-    static constexpr float vertices[8][3] = {
-        {-70,-25,-35},{70,-25,-35},{70,-25,35},{-70,-25,35},
-        {-40,20,-28},{35,20,-28},{35,20,28},{-40,20,28}
-    };
-    static constexpr unsigned edges[12][2] = {
-        {0,1},{1,2},{2,3},{3,0},{4,5},{5,6},{6,7},{7,4},{0,4},{1,5},{2,6},{3,7}
-    };
-    const float c = std::cos(angle), s = std::sin(angle), scale = dashboard ? .85f : 1.7f;
-    for (unsigned i = 0; i < 12; ++i) {
-        for (unsigned j = 0; j < 2; ++j) {
-            const auto &v = vertices[edges[i][j]];
-            const float x = v[0] * c - v[2] * s, z = v[0] * s + v[2] * c;
-            points[i][j] = {
-                static_cast<lv_value_precise_t>(233 + scale * x),
-                static_cast<lv_value_precise_t>((dashboard ? 239.0f : screen_radius) - scale * (v[1] + z * .35f))
-            };
-        }
-        lv_line_set_points(lines[i], points[i], 2);
     }
 }
 void create_settings(lv_obj_t *settings) {
@@ -761,6 +661,15 @@ void create_wifi(lv_obj_t *network) {
     lv_obj_add_flag(wifi_password_page, LV_OBJ_FLAG_HIDDEN);
 }
 
+// Avoid invalidating scaled text layers on every animation tick.
+void set_text(lv_obj_t *obj, const char *text) {
+    if (std::strcmp(lv_label_get_text(obj), text)) lv_label_set_text(obj, text);
+}
+void set_readout(lv_obj_t *obj, const obd::Value &value, const char *suffix = "") {
+    char text[16];
+    if (value.valid) std::snprintf(text, sizeof(text), "%d%s", value.value, suffix);
+    set_text(obj, value.valid ? text : "--");
+}
 void update(lv_timer_t *) {
     const auto time = now();
     if (!read_view(view)) return;
@@ -778,56 +687,49 @@ void update(lv_timer_t *) {
             step_model(auto_control.advance(tick, count, auto_direction));
         } else auto_control.reset(tick);
         if (!automatic && !holding) step_model(inertia.advance(tick));
-        if (model_image) {
-            present_material(model_image, false, model_frame);
-        } else draw_car(model_lines, model_points, model_angle, false);
+        const bool ok = present_material(model_image, Media::Car, model_frame);
+        lv_obj_set_flag(model_error, LV_OBJ_FLAG_HIDDEN, ok);
     }
     if (page == Page::Network) update_wifi();
     if (page == Page::Editor) {
-        lv_label_set_text_fmt(editor_current, "Saved: %04u RPM", view.dashboard.target);
         constexpr unsigned weights[] = {1000, 100, 10, 1};
         for (unsigned i = 0; i < 4; ++i) {
-            lv_label_set_text_fmt(digit_values[i], "%u", view.candidate / weights[i] % 10);
+            const char digit[] = {char('0' + view.candidate / weights[i] % 10), 0};
+            set_text(digit_values[i], digit);
         }
-        if (roller_column != view.selected) {
-            roller_column = view.selected;
-            roller_value = view.candidate / weights[roller_column] % 10;
-            for (unsigned i = 0; i < 4; ++i) {
-                if (i == roller_column) lv_obj_add_flag(digits[i], LV_OBJ_FLAG_HIDDEN);
-                else lv_obj_remove_flag(digits[i], LV_OBJ_FLAG_HIDDEN);
-            }
-            lv_obj_align(editor_roller, LV_ALIGN_CENTER,
-                         digit_left + digit_stride * static_cast<int>(roller_column) +
-                             digit_width / 2 - screen_radius,
-                         digit_center_y - screen_radius);
-            lv_roller_set_selected(editor_roller, roller_value, LV_ANIM_OFF);
-        }
-        const char *hint = "Swipe up/down. Hold 1s to save.";
+        const int dx = digit_start + int(view.selected) * digit_stride - screen_radius;
+        lv_obj_set_x(arrow_up, dx);
+        lv_obj_set_x(arrow_down, dx);
+        const char *hint = "";
         if (!view.candidate || view.save == View::Save::Invalid) hint = "Valid range: 0001 - 9999";
-        if (view.save == View::Save::Failed) hint = "Save failed. Hold 1s to retry.";
-        lv_label_set_text(editor_hint, hint);
+        if (view.save == View::Save::Failed) hint = "Save failed. Hold to retry.";
+        set_text(editor_hint, hint);
     }
     if (page != Page::Dashboard) return;
     const auto &s = view.dashboard;
-    if (s.data.rpm.valid) lv_label_set_text_fmt(rpm_label, "%d", s.data.rpm.value);
-    else lv_label_set_text(rpm_label, "--");
-    if (s.data.speed.valid) lv_label_set_text_fmt(speed_label, "%d", s.data.speed.value);
-    else lv_label_set_text(speed_label, "--");
-    if (s.data.coolant.valid) lv_label_set_text_fmt(temperature, "%d\xC2\xB0" "C", s.data.coolant.value);
-    else lv_label_set_text(temperature, "--");
-    lv_label_set_text(status, !s.connected ? "OBD disconnected" :
-                      (!s.data.rpm.valid ? "Waiting for data" : ""));
-    update_gauge(s);
-    if (s.animation_period_ms && time - frame_at >= s.animation_period_ms) {
-        frame = (frame + 1) % 8; frame_at = time;
+    auto *readout = wheel ? wheel_rpm : rpm_label;
+    set_readout(readout, s.data.rpm);
+    const unsigned cell = static_cast<unsigned>(std::lround(s.gauge_position));
+    bool available = present_material(gauge, Media::Gauge, cell);
+    if (wheel) {
+        const float dt = frame_at ? std::min(0.1f, float(time - frame_at) / 1000.f) : 0;
+        frame_at = time;
+        const float target = s.wheel_turns_per_second;
+        if (!target) wheel_speed = 0;
+        else wheel_speed += (target - wheel_speed) * dt / (0.13f + dt);
+        wheel_phase += wheel_speed * dt;
+        wheel_phase -= std::floor(wheel_phase);
+        const auto index = unsigned(wheel_phase * frame_count(Media::Wheel));
+        available &= present_material(dashboard_image, Media::Wheel, index);
+    } else {
+        set_readout(speed_label, s.data.speed);
+        set_readout(temperature, s.data.coolant, "°");
     }
-    if (!s.animation_period_ms) frame_at = time;
-    if (dashboard_image) present_material(dashboard_image, true, frame);
-    else draw_car(dash_lines, dash_points, frame * (6.2831853f / 8), true);
-    if (s.effect == obd::EffectPhase::Playing) {
-        lv_obj_remove_flag(effect, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_set_style_bg_opa(effect, time / 180 % 2 ? LV_OPA_90 : LV_OPA_50, 0);
-    } else lv_obj_add_flag(effect, LV_OBJ_FLAG_HIDDEN);
+    const bool playing = s.effect == obd::EffectPhase::Playing;
+    if (playing) available &= present_material(effect, Media::Perfect, s.effect_frame);
+    lv_obj_set_flag(effect, LV_OBJ_FLAG_HIDDEN, !playing || !frame_count(Media::Perfect));
+    set_text(status, !available ? "Check SD card" : !s.connected ? "OBD disconnected" :
+                      (!s.data.rpm.valid ? "Waiting for data" : ""));
 }
 }
 void create_ui() {
@@ -845,87 +747,12 @@ void create_ui() {
     auto *model = pages[0], *settings = pages[1], *dashboard = pages[2], *editor = pages[3], *network = pages[4];
     lv_obj_set_style_bg_color(model, lv_color_black(), 0);
     lv_obj_set_style_bg_opa(model, LV_OPA_COVER, 0);
-    if (car_frame_count()) {
-        model_image = lv_image_create(model);
-        lv_obj_set_size(model_image, model_width, model_height);
-        lv_obj_add_flag(model_image, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_center(model_image);
-        lv_obj_remove_flag(model_image, LV_OBJ_FLAG_CLICKABLE);
-    } else make_car(model, model_lines, false);
+    model_image = picture(model, 0, 0);
+    model_error = label(model, "Check SD card: /cars/frames.carpack", 0, 220, &lv_font_montserrat_16, accent);
+    lv_obj_set_flag(model_error, LV_OBJ_FLAG_HIDDEN, car_frame_count() > 0);
     create_settings(settings);
-    create_gauge(dashboard);
-    create_dashboard_readouts(dashboard);
-    if (dashboard_frame_count()) {
-        dashboard_image = lv_image_create(dashboard);
-        lv_obj_set_size(dashboard_image, 248, 112);
-        lv_obj_add_flag(dashboard_image, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_align(dashboard_image, LV_ALIGN_TOP_MID, 0, 180);
-        lv_obj_remove_flag(dashboard_image, LV_OBJ_FLAG_CLICKABLE);
-    } else make_car(dashboard, dash_lines, true);
-    status = label(dashboard, "OBD disconnected", 0, 399, &lv_font_montserrat_16, muted);
-    label(editor, "Perfect target", 0, 67, &lv_font_montserrat_28);
-    editor_current = label(editor, "Saved: 4000 RPM", 0, 113, &lv_font_montserrat_20, muted);
-    for (unsigned i = 0; i < 4; ++i) {
-        digits[i] = lv_obj_create(editor);
-        lv_obj_remove_style_all(digits[i]);
-        lv_obj_set_pos(digits[i], digit_left + digit_stride * i, digit_center_y - digit_height / 2);
-        lv_obj_set_size(digits[i], digit_width, digit_height);
-        lv_obj_set_style_bg_color(digits[i], lv_color_hex(0x211d1b), 0);
-        lv_obj_set_style_bg_opa(digits[i], LV_OPA_COVER, 0);
-        lv_obj_set_style_radius(digits[i], 12, 0);
-        lv_obj_add_flag(digits[i], LV_OBJ_FLAG_EVENT_BUBBLE);
-        lv_obj_add_flag(digits[i], LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_remove_flag(digits[i], LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_add_event_cb(digits[i], [](lv_event_t *event) {
-            if (!consumed) send(Action::SelectDigit,
-                                reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)));
-        }, LV_EVENT_CLICKED, reinterpret_cast<void *>(static_cast<uintptr_t>(i)));
-        digit_values[i] = lv_label_create(digits[i]);
-        lv_obj_set_style_text_font(digit_values[i], digit_font, 0);
-        lv_obj_set_style_text_color(digit_values[i], lv_color_hex(0xffffff), 0);
-        lv_label_set_text(digit_values[i], "0"); lv_obj_center(digit_values[i]);
-    }
-    editor_roller = lv_roller_create(editor);
-    lv_obj_remove_style_all(editor_roller);
-    lv_obj_set_style_bg_color(editor_roller, lv_color_hex(0x29160c), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(editor_roller, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_radius(editor_roller, 12, LV_PART_MAIN);
-    lv_obj_set_style_clip_corner(editor_roller, true, LV_PART_MAIN);
-    lv_obj_set_style_text_font(editor_roller, &lv_font_montserrat_20, LV_PART_MAIN);
-    lv_obj_set_style_text_color(editor_roller, lv_color_hex(0xd9a17e), LV_PART_MAIN);
-    // LVGL sizes the highlight from both font heights and the main line spacing.
-    constexpr int roller_line_space = 26;
-    lv_obj_set_style_text_line_space(editor_roller, roller_line_space, LV_PART_MAIN);
-    lv_obj_set_style_text_align(editor_roller, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(editor_roller, lv_color_hex(0xa74300), LV_PART_SELECTED);
-    lv_obj_set_style_bg_opa(editor_roller, LV_OPA_COVER, LV_PART_SELECTED);
-    lv_obj_set_style_text_font(editor_roller, digit_font, LV_PART_SELECTED);
-    lv_obj_set_style_text_line_space(editor_roller, roller_line_space, LV_PART_SELECTED);
-    lv_obj_set_style_text_color(editor_roller, lv_color_white(), LV_PART_SELECTED);
-    lv_obj_set_style_text_align(editor_roller, LV_TEXT_ALIGN_CENTER, LV_PART_SELECTED);
-    lv_obj_set_style_anim_duration(editor_roller, 150, LV_PART_MAIN);
-    lv_roller_set_options(editor_roller, "0\n1\n2\n3\n4\n5\n6\n7\n8\n9", LV_ROLLER_MODE_INFINITE);
-    lv_roller_set_visible_row_count(editor_roller, 3);
-    lv_obj_set_width(editor_roller, digit_width);
-    lv_obj_add_flag(editor_roller, LV_OBJ_FLAG_EVENT_BUBBLE);
-    lv_obj_add_event_cb(editor_roller, [](lv_event_t *) {
-        const unsigned value = lv_roller_get_selected(editor_roller);
-        if (value == roller_value) return;
-        if (!consumed && send(Action::SetDigit, value)) roller_value = value;
-        else lv_roller_set_selected(editor_roller, roller_value, LV_ANIM_OFF);
-    }, LV_EVENT_VALUE_CHANGED, nullptr);
-    editor_hint = label(editor, "Swipe up/down. Hold 1s to save.", 0, 336);
+    create_instruments(dashboard, editor);
     create_wifi(network);
-    effect = lv_obj_create(dashboard);
-    lv_obj_remove_style_all(effect);
-    lv_obj_set_size(effect, screen_size, screen_size);
-    lv_obj_set_style_radius(effect, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(effect, lv_color_hex(muted), 0);
-    lv_obj_remove_flag(effect, LV_OBJ_FLAG_CLICKABLE);
-    auto *perfect = label(effect, "PERFECT", 0, 0, &lv_font_montserrat_48);
-    lv_obj_center(perfect);
-    lv_obj_remove_flag(perfect, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_flag(effect, LV_OBJ_FLAG_HIDDEN);
     show(Page::Model);
     lv_obj_invalidate(screen);
     lv_timer_create(update, 33, nullptr);

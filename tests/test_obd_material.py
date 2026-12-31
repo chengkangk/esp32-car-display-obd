@@ -1,4 +1,4 @@
-"""Validate the actual generated pack before embedding/flashing it."""
+"""Check a generated OBD SD tree without opening hardware."""
 import hashlib
 import io
 import json
@@ -6,34 +6,42 @@ import os
 from pathlib import Path
 import struct
 import unittest
+import zlib
 
 from PIL import Image
 
 
 class MaterialPackTest(unittest.TestCase):
     def test_every_frame_and_manifest(self):
-        path = Path(os.environ["OBD_MATERIAL_PACK"])
-        data = path.read_bytes()
-        manifest = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
-        magic, version, cars, dashboard, length = struct.unpack_from("<8sIIII", data)
-        self.assertEqual((magic, version, cars, dashboard, length),
-                         (b"OBDMAT01", 1, 720, 8, len(data)))
-        self.assertEqual(hashlib.sha256(data).hexdigest(), manifest["sha256"])
-        self.assertEqual(manifest["car_order"], "reverse_keep_first")
-        self.assertEqual([Path(x["source"]).stem.split(".")[-1] for x in manifest["frames"][:3]], ["1", "720", "719"])
-        end = 24 + 16 * (cars + dashboard)
-        for index in range(cars + dashboard):
-            offset, size, width, height = struct.unpack_from("<IIII", data, 24 + index * 16)
-            self.assertEqual(offset, end)
-            self.assertLessEqual(offset + size, len(data))
-            self.assertEqual((width, height), (360, 250) if index < cars else (248, 112))
-            with Image.open(io.BytesIO(data[offset:offset + size])) as image:
-                image.load()
-                self.assertEqual(image.size, (width, height))
-                self.assertEqual(image.format, "JPEG")
-                self.assertFalse(image.info.get("progressive", False))
-            end += size
-        self.assertEqual(end, len(data))
+        root = Path(os.environ["OBD_SD_ROOT"])
+        manifest = json.loads(root.with_suffix(".json").read_text(encoding="utf-8"))
+        for kind, (name, count, w, h) in enumerate([
+            ("cars/frames.carpack", 720, 360, 250), ("obd/wheel.bin", 360, 320, 320),
+            ("obd/gauge.bin", 49, 466, 466), ("obd/perfect.bin", 33, 466, 466)
+        ]):
+            data = (root / name).read_bytes()
+            self.assertEqual(hashlib.sha256(data).hexdigest(), manifest[name]["sha256"])
+            if kind == 0:
+                self.assertEqual([Path(x).stem.split(".")[-1] for x in manifest[name]["sources"][:3]],
+                                 ["1", "720", "719"])
+            end = 32 + 12 * count
+            self.assertEqual(struct.unpack_from("<8s6I", data),
+                             (b"OBDSD001", kind, count, w, h, len(data), zlib.crc32(data[32:end])))
+            for index in range(count):
+                offset, size, crc = struct.unpack_from("<III", data, 32 + index * 12)
+                self.assertEqual(offset, end)
+                payload = data[offset:offset+size]
+                self.assertEqual(zlib.crc32(payload), crc)
+                if kind < 2:
+                    with Image.open(io.BytesIO(payload)) as image:
+                        image.load()
+                        self.assertEqual(image.size, (w, h))
+                        self.assertEqual(image.format, "JPEG")
+                        self.assertFalse(image.info.get("progressive", False))
+                else:
+                    self.assertEqual(len(zlib.decompress(payload)), w*h*4)
+                end += size
+            self.assertEqual(end, len(data))
 
 
 if __name__ == "__main__":

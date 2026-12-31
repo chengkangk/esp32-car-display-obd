@@ -1,71 +1,88 @@
-"""Prepare independent JPEG material for the 466x466 OBD prototype.
-
-Inputs are extracted copies in this repository. Preserve every input frame;
-fit onto black canvases without stretching. Output is a new-board-only pack.
-"""
+"""Prepare local OBD SD files. The output directory represents the card root."""
 import argparse
 import hashlib
 import io
 import json
 import re
 import struct
+import zlib
 from pathlib import Path
 
 from PIL import Image, ImageOps
 
-MAGIC = b"OBDMAT01"
-HEADER = struct.Struct("<8sIIII")
-ENTRY = struct.Struct("<IIII")
+HEADER = struct.Struct("<8s6I")
+ENTRY = struct.Struct("<III")
 
 
 def natural(path):
     return [int(s) if s.isdigit() else s.lower() for s in re.split(r"(\d+)", path.name)]
 
 
-def prepare(car_dir, dash_dir, destination):
-    car = sorted(car_dir.rglob("*.jpg"), key=natural)
-    dash = sorted(dash_dir.rglob("*.jpg"), key=natural)
-    if not car or not dash:
-        raise ValueError("Both car and dashboard source frames are required")
-    car = car[:1] + car[:0:-1] # Preserve the base product's reverse_keep_first order.
-    offset = HEADER.size + ENTRY.size * (len(car) + len(dash))
-    entries, payloads, records = [], [], []
-    for files, dimensions, role in [(car, (360, 250), "car"), (dash, (248, 112), "dashboard")]:
+def encode(source, size, kind):
+    with Image.open(source) as image:
+        rgba = ImageOps.exif_transpose(image).convert("RGBA")
+    if kind != 0 and rgba.size != size:
+        raise ValueError(f"Unexpected dimensions: {source}")
+    if kind >= 2:
+        return zlib.compress(rgba.tobytes("raw", "BGRA"), 6)
+    if kind == 0:
+        rgba = ImageOps.contain(rgba, size, Image.Resampling.LANCZOS)
+    canvas = Image.new("RGB", size, "black")
+    canvas.paste(rgba, ((size[0]-rgba.width)//2, (size[1]-rgba.height)//2), rgba)
+    out = io.BytesIO()
+    canvas.save(out, "JPEG", quality=92, subsampling=2, optimize=True, progressive=False)
+    return out.getvalue()
+
+
+def pack(path, files, size, kind):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    offset = HEADER.size + len(files) * ENTRY.size
+    entries = []
+    with path.open("xb") as out:
+        out.seek(offset)
         for source in files:
-            with Image.open(source) as original:
-                rgb = ImageOps.exif_transpose(original).convert("RGB")
-                source_size = rgb.size
-                fitted = ImageOps.contain(rgb, dimensions, Image.Resampling.LANCZOS)
-                canvas = Image.new("RGB", dimensions, "black")
-                canvas.paste(fitted, ((dimensions[0] - fitted.width) // 2,
-                                     (dimensions[1] - fitted.height) // 2))
-                encoded = io.BytesIO()
-                canvas.save(encoded, "JPEG", quality=75, subsampling=2, optimize=True,
-                            progressive=False)
-            data = encoded.getvalue()
-            entries.append(ENTRY.pack(offset, len(data), *dimensions))
-            payloads.append(data)
-            records.append({"role": role, "source": str(source), "source_size": source_size,
-                            "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
-                            "offset": offset, "size": len(data), "dimensions": dimensions})
+            data = encode(source, size, kind)
+            if not 0 < len(data) <= 524288:
+                raise ValueError(source)
+            entries.append(ENTRY.pack(offset, len(data), zlib.crc32(data)))
+            out.write(data)
             offset += len(data)
-    result = HEADER.pack(MAGIC, 1, len(car), len(dash), offset) + b"".join(entries + payloads)
-    if destination.exists():
-        raise FileExistsError(destination)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_bytes(result)
-    manifest = {"format": MAGIC.decode(), "version": 1, "car_frames": len(car),
-                "car_order": "reverse_keep_first",
-                "dashboard_frames": len(dash), "bytes": len(result),
-                "sha256": hashlib.sha256(result).hexdigest(), "frames": records}
-    destination.with_suffix(".json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps({k: v for k, v in manifest.items() if k != "frames"}, indent=2))
+        table = b"".join(entries)
+        out.seek(0)
+        out.write(HEADER.pack(b"OBDSD001", kind, len(files), *size, offset, zlib.crc32(table)))
+        out.write(table)
+    return dict(count=len(files), bytes=offset, sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                sources=[f.name for f in files])
+
+
+def prepare(car_dir, design, root):
+    car = sorted(car_dir.rglob("*.jpg"), key=natural)
+    if not 1 <= len(car) <= 1440:
+        raise ValueError("Expected 1..1440 car frames")
+    groups = [("cars/frames.carpack", car[:1]+car[:0:-1], (360, 250))]
+    if design:
+        obd = design / "obd"
+        wheel = [obd / "轮毂/x" / f"1.120.{n}.png" for n in range(1, 361)]
+        gauge = [design / "刻度/刻度" / f"{n}-02.png" for n in range(1, 50)]
+        effect = [obd / "p的特效" / ("12月30日 (1)" + (f"({n})" if n else "") + ".png")
+                  for n in range(33)]
+        groups.extend([("obd/wheel.bin", wheel, (320, 320)), ("obd/gauge.bin", gauge, (466, 466)),
+                       ("obd/perfect.bin", effect, (466, 466))])
+    for name, files, _ in groups:
+        if (root / name).exists():
+            raise FileExistsError(root / name)
+        for source in files:
+            if not source.is_file():
+                raise FileNotFoundError(source)
+    manifest = {name: pack(root / name, files, size, kind)
+                for kind, (name, files, size) in enumerate(groups)}
+    root.with_suffix(".json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--car", type=Path, required=True)
-    p.add_argument("--dashboard", type=Path, required=True)
+    p.add_argument("--design", type=Path, help="Extracted design root. Omit for a car-only replacement.")
     p.add_argument("--output", type=Path, required=True)
-    a = p.parse_args()
-    prepare(a.car, a.dashboard, a.output)
+    args = p.parse_args()
+    prepare(args.car, args.design, args.output)

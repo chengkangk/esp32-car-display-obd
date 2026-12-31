@@ -59,11 +59,16 @@ void data_and_scale() {
     CHECK(!e.publish(Field::Coolant, 216, 200));
     e.tick(200);
     auto s = e.snapshot(200);
-    CHECK(s.gauge_position == 12.5f && s.animation_period_ms == 100);
+    CHECK(s.gauge_position == 14.5f && s.wheel_turns_per_second == 0.25f);
     CHECK(!s.data.coolant.valid && !s.data.load.valid);
     CHECK(!e.snapshot(2100).data.rpm.valid && e.snapshot(2100).data.speed.valid);
+    CHECK(e.snapshot(2100).wheel_turns_per_second == 0);
+    CHECK(e.publish(Field::Speed, 0, 2110));
+    CHECK(e.publish(Field::Rpm, 4000, 2110));
+    CHECK(e.snapshot(2110).gauge_position == 29);
+    CHECK(e.snapshot(2110).wheel_turns_per_second == 0.5f);
     CHECK(e.publish(Field::Rpm, 65535, 2200));
-    CHECK(e.snapshot(2200).gauge_position == 50);
+    CHECK(e.snapshot(2200).gauge_position == 48);
     e.set_target(1); CHECK(e.snapshot(2200).target == 1);
     e.real_connected(false);
     CHECK(!e.snapshot(2200).data.rpm.valid);
@@ -112,7 +117,7 @@ void simulation_and_lease() {
     CHECK(e.snapshot(16000).data.speed.value == 125);
     e.buttons(false, true, 16000);
     for (Millis t = 16200; t <= 27000; t += 200) e.buttons(false, true, t);
-    CHECK(e.snapshot(27000).data.rpm.value == 0 && e.snapshot(27000).animation_period_ms == 0);
+    CHECK(e.snapshot(27000).data.rpm.value == 0 && e.snapshot(27000).wheel_turns_per_second == 0);
 }
 int main() {
     perfect_timing(); editing(); data_and_scale(); source_switch_during_effect(); simulation_and_lease();

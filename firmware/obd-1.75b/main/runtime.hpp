@@ -5,7 +5,7 @@
 #include "freertos/task.h"
 
 namespace app {
-enum class Action { Session, Control, BeginEdit, SelectDigit, SetDigit, SaveTarget, Brightness,
+enum class Action { Session, Control, BeginEdit, SelectDigit, AdjustDigit, SaveTarget, Brightness,
                     Network, RealConnection, RealValue };
 struct Command {
     Action action = Action::Control;

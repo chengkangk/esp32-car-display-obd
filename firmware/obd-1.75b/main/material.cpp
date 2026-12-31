@@ -1,197 +1,192 @@
 #include "material.hpp"
-#include "FrameSlots.hpp"
-#include "src/misc/cache/instance/lv_image_cache.h"
+#include "bsp/esp-bsp.h"
 #include "esp_heap_caps.h"
-#include "esp_log.h"
-#include "esp_timer.h"
 #include "esp_jpeg_dec.h"
+#include "esp_log.h"
+#include "esp_rom_crc.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "miniz.h"
+#include "src/misc/cache/instance/lv_image_cache.h"
 #include <algorithm>
-#include <cstdint>
+#include <cstdio>
 #include <cstring>
 
-#if OBD_EMBEDDED_MATERIAL
-extern const uint8_t material_start[] asm("_binary_obd_material_start");
-extern const uint8_t material_end[] asm("_binary_obd_material_end");
+#ifdef CONFIG_BSP_SD_FORMAT_ON_MOUNT_FAIL
+#error "OBD must never format a card when mounting fails"
 #endif
 
 namespace app {
 namespace {
-lv_image_dsc_t *frames;
-unsigned cars = 0, dashboard = 0;
-[[maybe_unused]] uint32_t word(const uint8_t *p) {
-    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
-}
-struct Buffer { uint8_t *pixels = nullptr; lv_image_dsc_t image = {}; };
-Buffer buffers[FrameSlots::count];
-FrameSlots ownership;
-portMUX_TYPE publication_lock = portMUX_INITIALIZER_UNLOCKED;
-TaskHandle_t decoder_task = nullptr;
-jpeg_dec_handle_t decoder = nullptr;
-unsigned requested_key = UINT32_MAX;
-bool requested_dashboard = false;
-uint64_t request_sequence = 0, published = 0;
-uint64_t shown_sequence[2] = {};
-int showing[2] = {-1, -1};
-size_t capacity = 0;
+constexpr char tag[] = "obd_sd";
+constexpr unsigned none = UINT32_MAX;
+struct Entry { uint32_t offset, size, crc; };
+struct Header { char magic[8]; uint32_t kind, count, width, height, bytes, crc; };
+static_assert(sizeof(Header) == 32 && sizeof(Entry) == 12);
 
-void decode_task(void *) {
-    uint64_t completed = 0;
-    uint32_t decoded = 0, failed = 0;
-    int64_t decode_us = 0, stats_at = esp_timer_get_time();
-    uint64_t published_at = 0;
-    while (true) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        while (true) {
-            portENTER_CRITICAL(&publication_lock);
-            const unsigned key = requested_key;
-            const bool is_dashboard = requested_dashboard;
-            const uint64_t sequence = request_sequence;
-            const int slot = key < cars + dashboard && sequence != completed ? ownership.claim(key, is_dashboard, sequence) : -1;
-            portEXIT_CRITICAL(&publication_lock);
-            if (slot < 0) break;
-            const auto &source = frames[key];
-            jpeg_dec_io_t io = {};
-            io.inbuf = const_cast<uint8_t *>(source.data);
-            io.inbuf_len = static_cast<int>(source.data_size);
-            jpeg_dec_header_info_t info = {};
-            int bytes = 0;
-            const int64_t started = esp_timer_get_time();
-            bool ok = jpeg_dec_parse_header(decoder, &io, &info) == JPEG_ERR_OK &&
-                info.width == source.header.w && info.height == source.header.h &&
-                jpeg_dec_get_outbuf_len(decoder, &bytes) == JPEG_ERR_OK && bytes > 0 && size_t(bytes) <= capacity;
-            if (ok) {
-                io.outbuf = buffers[slot].pixels;
-                ok = jpeg_dec_process(decoder, &io) == JPEG_ERR_OK;
-            }
-            decode_us += esp_timer_get_time() - started;
-            if (ok) {
-                auto &image = buffers[slot].image;
-                image = {};
-                image.header.magic = LV_IMAGE_HEADER_MAGIC;
-                image.header.cf = LV_COLOR_FORMAT_RGB565;
-                image.header.w = info.width;
-                image.header.h = info.height;
-                image.header.stride = info.width * 2;
-                image.data_size = bytes;
-                image.data = buffers[slot].pixels;
-                ++decoded;
-            } else {
-                if (!failed) ESP_LOGE("obd_decode", "JPEG decode failed at key=%u", key);
-                ++failed;
-            }
-            portENTER_CRITICAL(&publication_lock);
-            if (ok && requested_dashboard == is_dashboard) ownership.publish(slot);
-            else ownership.discard(slot);
-            completed = sequence;
-            const uint64_t presented = published;
-            portEXIT_CRITICAL(&publication_lock);
-            const int64_t time = esp_timer_get_time();
-            if (time - stats_at >= 5000000) {
-                ESP_LOGI("obd_decode", "RGB565 worker: decoded=%lu failed=%lu mean_us=%lld UI_publications=%llu interval_ms=%lld",
-                    static_cast<unsigned long>(decoded), static_cast<unsigned long>(failed),
-                    static_cast<long long>(decode_us / std::max<uint32_t>(1, decoded + failed)),
-                    static_cast<unsigned long long>(presented - published_at), static_cast<long long>((time - stats_at) / 1000));
-                stats_at = time; published_at = presented; decoded = failed = 0; decode_us = 0;
-            }
-        }
+struct Stream {
+    const char *path;
+    unsigned width, height, expected;
+    FILE *file = nullptr;
+    Entry *entries = nullptr;
+    unsigned count = 0;
+    lv_image_dsc_t frames[2] = {};
+    uint8_t *pixels[2] = {};
+    // The worker owns back until it marks it ready. The GUI returns the
+    // previous front only after changing the source and dropping its cache.
+    unsigned back = 0, requested = none, completed = none;
+    bool ready = false, failed = false;
+};
+Stream streams[] = {
+    {BSP_SD_MOUNT_POINT "/cars/frames.carpack", 360, 250, 0},
+    {BSP_SD_MOUNT_POINT "/obd/wheel.bin", 320, 320, 360},
+    {BSP_SD_MOUNT_POINT "/obd/gauge.bin", 466, 466, 49},
+    {BSP_SD_MOUNT_POINT "/obd/perfect.bin", 466, 466, 33},
+};
+portMUX_TYPE guard = portMUX_INITIALIZER_UNLOCKED;
+TaskHandle_t worker;
+jpeg_dec_handle_t decoder;
+uint8_t *input;
+unsigned max_input;
+
+uint8_t *allocate(size_t size) {
+    return static_cast<uint8_t *>(heap_caps_aligned_alloc(16, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+}
+void close_stream(Stream &s) {
+    if (s.file) fclose(s.file);
+    heap_caps_free(s.entries);
+    for (auto *p : s.pixels) heap_caps_free(p);
+    s.file = nullptr;
+    s.count = 0;
+    s.entries = nullptr;
+    s.pixels[0] = s.pixels[1] = nullptr;
+}
+bool open_stream(Stream &s, unsigned kind) {
+    s.file = fopen(s.path, "rb");
+    if (!s.file) return false;
+    setvbuf(s.file, nullptr, _IONBF, 0);
+    Header h;
+    if (fread(&h, sizeof(h), 1, s.file) != 1 || memcmp(h.magic, "OBDSD001", 8) ||
+        h.kind != kind || !h.count || h.count > 1440 || (s.expected && h.count != s.expected) ||
+        h.width != s.width || h.height != s.height) return false;
+    const size_t table = h.count * sizeof(Entry);
+    s.entries = reinterpret_cast<Entry *>(allocate(table));
+    if (!s.entries || fread(s.entries, table, 1, s.file) != 1 ||
+        esp_rom_crc32_le(0, reinterpret_cast<uint8_t *>(s.entries), table) != h.crc ||
+        fseek(s.file, 0, SEEK_END) || ftell(s.file) != static_cast<long>(h.bytes)) return false;
+    unsigned end = sizeof(h) + table;
+    for (unsigned i = 0; i < h.count; ++i) {
+        const auto &e = s.entries[i];
+        if (e.offset != end || !e.size || e.size > 524288) return false;
+        max_input = std::max(max_input, unsigned(e.size));
+        end += e.size;
     }
-}
-}
-bool init_material() {
-#if OBD_EMBEDDED_MATERIAL
-    const auto *data = material_start;
-    const size_t bytes = material_end - material_start;
-    if (bytes < 24 || std::memcmp(data, "OBDMAT01", 8) || word(data + 8) != 1 || word(data + 20) != bytes)
-        return false;
-    const unsigned car_count = word(data + 12), dash_count = word(data + 16);
-    if (!car_count || car_count > 1440 || !dash_count || dash_count > 120) return false;
-    const unsigned count = car_count + dash_count;
-    size_t end = 24 + size_t(count) * 16;
-    if (end > bytes) return false;
-    auto *parsed = static_cast<lv_image_dsc_t *>(heap_caps_calloc(count, sizeof(lv_image_dsc_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!parsed) return false;
-    for (unsigned i = 0; i < count; ++i) {
-        const auto *entry = data + 24 + i * 16;
-        const uint32_t offset = word(entry), size = word(entry + 4);
-        const uint32_t width = word(entry + 8), height = word(entry + 12);
-        if (offset != end || size < 4 || size > bytes - end || !width || !height || width > 466 || height > 466 ||
-            data[offset] != 0xff || data[offset + 1] != 0xd8) {
-            heap_caps_free(parsed);
-            return false;
-        }
-        auto &image = parsed[i];
+    if (end != h.bytes) return false;
+    const bool alpha = kind >= 2;
+    for (unsigned i = 0; i < 2; ++i) {
+        auto &image = s.frames[i];
         image.header.magic = LV_IMAGE_HEADER_MAGIC;
-        image.header.cf = LV_COLOR_FORMAT_RAW;
-        image.header.w = width;
-        image.header.h = height;
-        image.data_size = size;
-        image.data = data + offset;
-        end += size;
+        image.header.cf = alpha ? LV_COLOR_FORMAT_ARGB8888 : LV_COLOR_FORMAT_RGB565;
+        image.header.w = s.width;
+        image.header.h = s.height;
+        image.header.stride = s.width * (alpha ? 4 : 2);
+        image.data_size = image.header.stride * s.height;
+        const unsigned padded = ((s.width + 15) & ~15u) * ((s.height + 15) & ~15u) * 2;
+        s.pixels[i] = allocate(alpha ? image.data_size : padded);
+        if (!s.pixels[i]) return false;
+        image.data = s.pixels[i];
     }
-    if (end != bytes) { heap_caps_free(parsed); return false; }
-    for (unsigned i = 0; i < count; ++i) {
-        const size_t padded = ((parsed[i].header.w + 15) & ~15u) * ((parsed[i].header.h + 15) & ~15u) * 2u;
-        capacity = std::max(capacity, padded);
+    s.count = h.count;
+    ESP_LOGI(tag, "%s: %u frames", s.path, s.count);
+    return true;
+}
+bool decode(Stream &s, unsigned index, unsigned slot) {
+    const Entry &e = s.entries[index];
+    if (fseek(s.file, e.offset, SEEK_SET) || fread(input, 1, e.size, s.file) != e.size ||
+        esp_rom_crc32_le(0, input, e.size) != e.crc) return false;
+    auto &image = s.frames[slot];
+    if (image.header.cf == LV_COLOR_FORMAT_ARGB8888)
+        return tinfl_decompress_mem_to_mem(s.pixels[slot], image.data_size, input, e.size,
+                                          TINFL_FLAG_PARSE_ZLIB_HEADER) == image.data_size;
+    jpeg_dec_io_t io = {};
+    io.inbuf = input;
+    io.inbuf_len = e.size;
+    io.outbuf = s.pixels[slot];
+    jpeg_dec_header_info_t info = {};
+    int bytes = 0;
+    return jpeg_dec_parse_header(decoder, &io, &info) == JPEG_ERR_OK &&
+           info.width == s.width && info.height == s.height &&
+           jpeg_dec_get_outbuf_len(decoder, &bytes) == JPEG_ERR_OK && bytes > 0 &&
+           unsigned(bytes) <= ((s.width + 15) & ~15u) * ((s.height + 15) & ~15u) * 2 &&
+           jpeg_dec_process(decoder, &io) == JPEG_ERR_OK;
+}
+void decode_task(void *) {
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        for (auto &s : streams) {
+            portENTER_CRITICAL(&guard);
+            const unsigned index = s.requested, slot = s.back;
+            const bool pending = !s.ready && index != s.completed;
+            portEXIT_CRITICAL(&guard);
+            if (!pending) continue;
+            const bool ok = decode(s, index, slot);
+            if (!ok) ESP_LOGE(tag, "Read/decode failed: %s frame %u", s.path, index);
+            portENTER_CRITICAL(&guard);
+            s.completed = index;
+            s.ready = ok;
+            s.failed = !ok;
+            portEXIT_CRITICAL(&guard);
+        }
+    }
+}
+}
+
+bool init_material() {
+    if (bsp_sdcard_mount() != ESP_OK) {
+        ESP_LOGE(tag, "SD mount failed");
+        return false;
+    }
+    unsigned kind = 0;
+    for (auto &s : streams) {
+        if (!open_stream(s, kind++)) {
+            ESP_LOGE(tag, "Unavailable or invalid pack: %s", s.path);
+            close_stream(s);
+        }
     }
     jpeg_dec_config_t config = DEFAULT_JPEG_DEC_CONFIG();
     config.output_type = JPEG_PIXEL_FORMAT_RGB565_LE;
-    bool ready = jpeg_dec_open(&config, &decoder) == JPEG_ERR_OK;
-    for (auto &buffer : buffers) {
-        buffer.pixels = static_cast<uint8_t *>(heap_caps_aligned_alloc(16, capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-        ready = ready && buffer.pixels;
-    }
-    if (!ready) {
-        for (auto &buffer : buffers) heap_caps_free(buffer.pixels);
+    input = max_input ? allocate(max_input) : nullptr;
+    if (!input || jpeg_dec_open(&config, &decoder) != JPEG_ERR_OK ||
+        xTaskCreatePinnedToCore(decode_task, "obd_sd", 12288, nullptr, 3, &worker, 1) != pdPASS) {
         if (decoder) jpeg_dec_close(decoder);
-        heap_caps_free(parsed);
+        heap_caps_free(input);
+        for (auto &s : streams) close_stream(s);
+        ESP_LOGE(tag, "SD decoder unavailable");
         return false;
     }
-    frames = parsed; cars = car_count; dashboard = dash_count;
-    if (xTaskCreatePinnedToCore(decode_task, "obd_jpeg", 6144, nullptr, 3, &decoder_task, 1) != pdPASS) {
-        for (auto &buffer : buffers) heap_caps_free(buffer.pixels);
-        jpeg_dec_close(decoder); heap_caps_free(parsed); frames = nullptr; cars = dashboard = 0;
-        return false;
-    }
-    ESP_LOGI("obd_material", "Material ready: car=%u frames, dashboard=%u frames, bytes=%u", cars, dashboard, unsigned(bytes));
-    ESP_LOGI("obd_material", "Background RGB565 decode: 4 bounded PSRAM buffers, capacity=%u each", unsigned(capacity));
     return true;
-#else
-    ESP_LOGI("obd_material", "Procedural placeholder; no embedded material configured");
-    return false;
-#endif
 }
-unsigned car_frame_count() { return cars; }
-unsigned dashboard_frame_count() { return dashboard; }
-const lv_image_dsc_t *car_frame(unsigned index) { return cars ? &frames[index % cars] : nullptr; }
-const lv_image_dsc_t *dashboard_frame(unsigned index) { return dashboard ? &frames[cars + index % dashboard] : nullptr; }
-bool present_material(lv_obj_t *image, bool is_dashboard, unsigned index) {
-    const unsigned count = is_dashboard ? dashboard : cars;
-    if (!count || !decoder_task) return false;
-    const unsigned key = (is_dashboard ? cars : 0) + index % count;
-    const unsigned kind = is_dashboard ? 1 : 0;
-    portENTER_CRITICAL(&publication_lock);
-    const bool changed = key != requested_key || is_dashboard != requested_dashboard;
-    if (changed) { requested_key = key; requested_dashboard = is_dashboard; ++request_sequence; }
-    const int selected = ownership.take(is_dashboard, shown_sequence[kind]);
-    if (selected >= 0) shown_sequence[kind] = ownership.slots[selected].sequence;
-    portEXIT_CRITICAL(&publication_lock);
-    if (changed) xTaskNotifyGive(decoder_task);
-    if (selected < 0) return showing[kind] >= 0;
-    const int previous = showing[kind];
-    lv_image_set_src(image, &buffers[selected].image);
-    lv_obj_remove_flag(image, LV_OBJ_FLAG_HIDDEN);
-    showing[kind] = selected;
-    if (previous >= 0) {
-        lv_image_cache_drop(&buffers[previous].image);
-        portENTER_CRITICAL(&publication_lock);
-        ownership.release(previous);
-        portEXIT_CRITICAL(&publication_lock);
+unsigned frame_count(Media media) { return streams[static_cast<unsigned>(media)].count; }
+
+bool present_material(lv_obj_t *image, Media media, unsigned index) {
+    auto &s = streams[static_cast<unsigned>(media)];
+    if (!s.count) return false;
+    index %= s.count;
+    portENTER_CRITICAL(&guard);
+    s.requested = index;
+    const unsigned slot = s.back;
+    const bool ready = s.ready, failed = s.failed;
+    const bool pending = index != s.completed;
+    portEXIT_CRITICAL(&guard);
+    if (ready) {
+        lv_image_set_src(image, &s.frames[slot]);
+        lv_image_cache_drop(&s.frames[1-slot]);
+        portENTER_CRITICAL(&guard);
+        s.back = 1-slot;
+        s.ready = false;
+        portEXIT_CRITICAL(&guard);
     }
-    portENTER_CRITICAL(&publication_lock);
-    ++published;
-    portEXIT_CRITICAL(&publication_lock);
-    return true;
+    if (pending) xTaskNotifyGive(worker);
+    return !failed;
 }
 }

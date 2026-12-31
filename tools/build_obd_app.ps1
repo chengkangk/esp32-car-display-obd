@@ -3,8 +3,7 @@ param(
     [string]$Action = 'build',
     [string]$IdfPath = 'E:\esp\v6.0.2\esp-idf',
     [string]$Python = 'C:\Espressif\tools\python\v6.0.2\venv\Scripts\python.exe',
-    [string]$ToolsPath = 'C:\Espressif\tools',
-    [string]$MaterialPack = ''
+    [string]$ToolsPath = 'C:\Espressif\tools'
 )
 $ErrorActionPreference = 'Stop'
 $obdRoot = Split-Path $PSScriptRoot -Parent
@@ -45,14 +44,6 @@ foreach ($obdName in @('xtensa-esp-elf', 'esp32ulp-elf', 'cmake', 'ninja', 'esp-
 $env:PATH = ($obdPaths -join ';') + ';' + $env:PATH
 $obdProject = Join-Path $obdRoot 'firmware\obd-1.75b'
 $obdBuild = Join-Path $obdRoot 'build-obd'
-$obdExtra = @()
-if ($MaterialPack) {
-    $obdPack = (Resolve-Path -LiteralPath $MaterialPack).Path
-    if (!$obdPack.StartsWith($obdRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
-        throw 'Material must be an independent copy inside the OBD repository.'
-    }
-    $obdExtra += @('-D', "OBD_MATERIAL_FILE=$obdPack")
-}
 & $Python (Join-Path $IdfPath 'tools\idf.py') -C $obdProject -B $obdBuild `
-    '-D' "SDKCONFIG=$obdBuild\sdkconfig" @obdExtra $Action
+    '-D' "SDKCONFIG=$obdBuild\sdkconfig" $Action
 exit $LASTEXITCODE

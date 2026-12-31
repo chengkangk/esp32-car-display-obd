@@ -9,9 +9,8 @@ constexpr Millis kDataTimeout = 2000;
 constexpr Millis kButtonLease = 750;
 constexpr Millis kEffectDuration = 3000;
 constexpr Millis kCooldownDuration = 1000;
-constexpr unsigned kGaugeCells = 51;
-// Provisional alignment: white lines at 0,5,...50; the sixth is cell 25.
-constexpr unsigned kPerfectCell = 25;
+constexpr unsigned kGaugeCells = 49;
+constexpr unsigned kPerfectCell = 29; // Zero-based: 30-02.png aligns with the orange line.
 
 enum class Source { Real, Phone };
 enum class Field { Rpm, Speed, Coolant, Load };
@@ -29,6 +28,7 @@ public:
     void reset();
     void disarm() { below_ = false; } // Preserve an effect already in progress.
     void update(Millis now, const Value &rpm, uint16_t target);
+    Millis started() const { return started_; }
     EffectPhase phase() const { return phase_; }
 private:
     EffectPhase phase_ = EffectPhase::Ready;
@@ -64,7 +64,8 @@ struct Snapshot {
     uint16_t target = kDefaultTarget;
     EffectPhase effect = EffectPhase::Ready;
     float gauge_position = 0;
-    unsigned animation_period_ms = 0; // 0 means stationary/unavailable.
+    float wheel_turns_per_second = 0;
+    unsigned effect_frame = 0;
 };
 
 class Engine {

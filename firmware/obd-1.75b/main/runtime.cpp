@@ -37,7 +37,7 @@ void run(void *) {
                                               cmd.restore, time, engine); break;
             case Action::BeginEdit: editor.begin(); view.save = View::Save::None; break;
             case Action::SelectDigit: editor.select(cmd.value); break;
-            case Action::SetDigit: editor.set_digit(cmd.value); view.save = View::Save::None; break;
+            case Action::AdjustDigit: editor.adjust(cmd.value); view.save = View::Save::None; break;
             case Action::SaveTarget:
                 if (!editor.editing()) break;
                 if (!editor.can_save()) { view.save = View::Save::Invalid; break; }
