@@ -37,17 +37,76 @@ esp_err_t draw(lv_display_t *, esp_lcd_panel_handle_t panel, int x1, int y1,
 }
 }
 
-// Called on the LVGL thread at REFR_START only. Use the same completion
-// flag as the BSP's SPI callback; never reuse a strip still owned by DMA.
+namespace {
+constexpr int half = rotated_capacity / 4;
+// Both direct paths run on the LVGL thread. The panel's completion ISR
+// releases the shared staging memory via LVGL's flushing flag.
+bool wait_dma(lv_display_t *disp) {
+    const auto start = lv_tick_get();
+    while (disp->flushing) {
+        if (lv_tick_elaps(start) > 20) return false;
+    }
+    return true;
+}
+bool begin_direct(lv_display_t *disp) {
+    if (!active_panel || disp->inv_p || disp->flush_wait_cb) return false;
+    return wait_dma(disp);
+}
+bool send_strip(lv_display_t *disp, int x, int y, int right, int bottom, uint16_t *buf) {
+    if (!wait_dma(disp)) return false;
+    disp->flushing = 1;
+    if (esp_lcd_panel_draw_bitmap(active_panel, x, y, right, bottom, buf) != ESP_OK) {
+        lv_display_flush_ready(disp);
+        return false;
+    }
+    return true;
+}
+}
+
+// Transpose clockwise and swap RGB565 bytes while reading contiguous
+// source rows. The black border aligns both ends to the CO5300 pixel pairs.
+__attribute__((optimize("O3")))
+bool obd_draw_car(const lv_image_dsc_t &frame) {
+    auto *disp = lv_display_get_default();
+    const int w = frame.header.w, h = frame.header.h;
+    if (frame.header.cf != LV_COLOR_FORMAT_RGB565 || frame.header.stride != 2*w ||
+        !((w == 368 && h == 272) || (w == 360 && h == 250)) || !begin_direct(disp))
+        return false;
+    const int left = (BSP_LCD_H_RES - h) / 2;
+    const int top = (BSP_LCD_V_RES - w) / 2;
+    const int pad = left & 1, edge = top & 1;
+    const int rows = w + 2*edge;
+    const int cols = h + 2*pad;
+    const int tile = (half / rows) & ~1;
+    int slot = 0;
+    for (int col = 0; col < cols; col += tile) {
+        const int n = std::min(tile, cols-col);
+        auto *buf = rotated_pixels + slot*half;
+        if (edge) {
+            std::fill_n(buf, n, 0);
+            std::fill_n(buf+(rows-1)*n, n, 0);
+        }
+        for (int j = 0; j < n; ++j) {
+            const int y = h-1+pad-col-j;
+            auto *out = buf + edge*n + j;
+            if (y < 0 || y >= h) {
+                for (int x = 0; x < w; ++x) out[x*n] = 0;
+            } else {
+                const auto *src = reinterpret_cast<const uint16_t *>(frame.data) + y*w;
+                for (int x = 0; x < w; ++x) out[x*n] = __builtin_bswap16(src[x]);
+            }
+        }
+        const int x0 = left-pad+col;
+        if (!send_strip(disp, x0, top-edge, x0+n, top-edge+rows, buf)) return false;
+        slot ^= 1;
+    }
+    return true;
+}
+
 bool obd_draw_wheel(const app::WheelRotor &rotor, unsigned phase) {
     auto *disp = lv_display_get_default();
-    if (!active_panel || disp->inv_p || disp->flush_wait_cb) return false;
-    const auto prior = lv_tick_get();
-    while (disp->flushing) {
-        if (lv_tick_elaps(prior) > 20) return false;
-    }
+    if (!begin_direct(disp)) return false;
     constexpr int offset = (BSP_LCD_H_RES - 320) / 2;
-    constexpr int half = rotated_capacity / 4;
     const app::WheelRotor::Rotation rotation(phase + app::WheelRotor::turn / 4);
     int slot = 0;
     // The CO5300 needs even origins and extents. Offset is 73, so start
@@ -68,16 +127,8 @@ bool obd_draw_wheel(const app::WheelRotor &rotor, unsigned phase) {
         if (end == y) return false;
         auto *buf = rotated_pixels + slot*half;
         rotor.strip<true>(buf, rotation, y, end, margin);
-        const auto start = lv_tick_get();
-        while (disp->flushing) {
-            if (lv_tick_elaps(start) > 20) return false;
-        }
-        disp->flushing = 1;
-        if (esp_lcd_panel_draw_bitmap(active_panel, offset+margin, offset+y,
-                                      offset+320-margin, offset+end, buf) != ESP_OK) {
-            lv_display_flush_ready(disp);
+        if (!send_strip(disp, offset+margin, offset+y, offset+320-margin, offset+end, buf))
             return false;
-        }
         slot ^= 1;
         y = end;
     }

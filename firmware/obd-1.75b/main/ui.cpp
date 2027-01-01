@@ -703,11 +703,14 @@ void set_readout(lv_obj_t *obj, const obd::Value &value, const char *suffix = ""
     if (value.valid) std::snprintf(text, sizeof(text), "%d%s", value.value, suffix);
     set_text(obj, value.valid ? text : "--");
 }
-void update(lv_timer_t *) {
+void update(lv_timer_t *timer) {
     const auto time = now();
     if (!read_view(view)) return;
     if (view.editing && page != Page::Editor) show(Page::Editor);
     else if (!view.editing && page == Page::Editor) show(Page::Dashboard);
+    // Poll completed Auto frames without imposing a 33ms wait on each JPEG.
+    const bool playing_car = page == Page::Model && automatic && auto_running;
+    lv_timer_set_period(timer, playing_car ? 4 : 33);
     if (holding && !moved && !consumed && time - pressed_at >= 1000 &&
         (page == Page::Dashboard || page == Page::Editor)) {
         consumed = true;
@@ -720,7 +723,8 @@ void update(lv_timer_t *) {
             step_model(auto_control.advance(tick, count, auto_direction));
         } else auto_control.reset(tick);
         if (!automatic && !holding) step_model(inertia.advance(tick));
-        const bool ok = present_material(model_image, Media::Car, model_frame);
+        const bool ok = present_material(model_image, Media::Car, model_frame,
+                                         playing_car && lv_obj_has_flag(model_error, LV_OBJ_FLAG_HIDDEN));
         lv_obj_set_flag(model_error, LV_OBJ_FLAG_HIDDEN, ok);
     }
     if (page == Page::Network) update_wifi();

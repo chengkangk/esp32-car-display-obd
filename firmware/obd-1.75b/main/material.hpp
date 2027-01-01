@@ -7,7 +7,7 @@ bool init_material(); // Startup only, before constructing the GUI.
 unsigned frame_count(Media media);
 inline unsigned car_frame_count() { return frame_count(Media::Car); }
 // GUI only. Wheel takes clockwise phase in 1/65536 turns, other streams take frame indices.
-bool present_material(lv_obj_t *image, Media media, unsigned index);
+bool present_material(lv_obj_t *image, Media media, unsigned index, bool auto_play = false);
 // Gauge uses a plain LVGL object so the transparent center can be skipped.
 void draw_gauge(lv_event_t *event);
 bool present_wheel(lv_obj_t *image, unsigned phase, bool unobstructed, bool &advanced);

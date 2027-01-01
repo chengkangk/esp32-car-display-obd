@@ -57,6 +57,7 @@ tinfl_decompressor *inflater;
 uint8_t *input;
 unsigned max_input;
 unsigned publications[2];
+unsigned car_direct, car_send_us;
 WheelRotor rotor;
 bool wheel_fallback = false;
 struct WheelReport { unsigned frames, ms, direct, max_gap; };
@@ -205,6 +206,7 @@ void decode_task(void *) {
         int64_t window, last, read_us, jpeg_us;
         unsigned samples, baseline;
     } stats[2] = {};
+    unsigned direct_base = 0, send_base = 0;
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         portENTER_CRITICAL(&guard);
@@ -237,11 +239,16 @@ void decode_task(void *) {
             s.failed = !ok;
             const auto kind = &s - streams;
             const unsigned shown = kind < 2 ? publications[kind] : 0;
+            const unsigned direct = car_direct, send_us = car_send_us;
             portEXIT_CRITICAL(&guard);
             if (ok && kind < 2) {
                 auto &[window, last, read_us, jpeg_us, samples, baseline] = stats[kind];
                 const auto end = esp_timer_get_time();
                 if (!window || start - last > 500000) {
+                    if (!is_wheel) {
+                        direct_base = direct;
+                        send_base = send_us;
+                    }
                     window = end;
                     baseline = shown;
                     samples = 0;
@@ -252,7 +259,15 @@ void decode_task(void *) {
                 jpeg_us += end - read_done;
                 ++samples;
                 if (end - window >= 3000000) {
-                    if (is_wheel && rotor.texture) {
+                    if (!is_wheel) {
+                        const unsigned sent = direct - direct_base;
+                        ESP_LOGI(tag, "car UI frames=%u interval_ms=%u mean_sd_crc_us=%u mean_jpeg_us=%u direct=%u mean_submit_us=%u",
+                                 shown - baseline, unsigned((end-window)/1000),
+                                 unsigned(read_us/samples), unsigned(jpeg_us/samples), sent,
+                                 sent ? (send_us-send_base)/sent : 0);
+                        direct_base = direct;
+                        send_base = send_us;
+                    } else if (rotor.texture) {
                         ESP_LOGI(tag, "wheel UI frames=%u interval_ms=%u mean_rotate_us=%u",
                                  shown - baseline, unsigned((end-window)/1000), unsigned(jpeg_us/samples));
                     } else {
@@ -349,7 +364,7 @@ void draw_gauge(lv_event_t *event) {
     layer->_clip_area = saved;
 }
 
-bool present_material(lv_obj_t *image, Media media, unsigned index) {
+bool present_material(lv_obj_t *image, Media media, unsigned index, bool auto_play) {
     auto &s = streams[static_cast<unsigned>(media)];
     if (!s.count) return false;
     index %= media == Media::Wheel ? WheelRotor::turn : s.count;
@@ -360,21 +375,42 @@ bool present_material(lv_obj_t *image, Media media, unsigned index) {
     const bool pending = index != s.completed;
     portEXIT_CRITICAL(&guard);
     if (ready) {
+        const bool fast = auto_play && media == Media::Car && lv_image_get_src(image) &&
+                          lv_display_is_invalidation_enabled(lv_display_get_default());
         if (media == Media::Gauge) {
             can_blit = gauge_layout[s.completed] == 2;
             lv_obj_set_user_data(image, &s.frames[slot]);
             lv_obj_invalidate(image);
         } else {
+            // Keep LVGL's front image current for pause, page changes and
+            // redraws, without scheduling a second draw of the same frame.
+            if (fast) lv_display_enable_invalidation(lv_display_get_default(), false);
             lv_image_set_src(image, &s.frames[slot]);
+            if (fast) lv_display_enable_invalidation(lv_display_get_default(), true);
         }
         lv_image_cache_drop(&s.frames[1-slot]);
         portENTER_CRITICAL(&guard);
         s.back = 1-slot;
         s.ready = false;
-        if (media == Media::Car || media == Media::Wheel) ++publications[static_cast<unsigned>(media)];
         portEXIT_CRITICAL(&guard);
+        // Decode into the released slot while DMA reads the new front.
+        if (pending) xTaskNotifyGive(worker);
+        const auto start = fast ? esp_timer_get_time() : 0;
+        const bool sent = fast && obd_draw_car(s.frames[slot]);
+        if (fast && !sent) lv_obj_invalidate(image);
+        const unsigned elapsed = sent ? unsigned(esp_timer_get_time()-start) : 0;
+        if (media == Media::Car || media == Media::Wheel) {
+            portENTER_CRITICAL(&guard);
+            ++publications[static_cast<unsigned>(media)];
+            if (sent) {
+                ++car_direct;
+                car_send_us += elapsed;
+            }
+            portEXIT_CRITICAL(&guard);
+        }
+    } else if (pending) {
+        xTaskNotifyGive(worker);
     }
-    if (pending) xTaskNotifyGive(worker);
     return !failed;
 }
 
