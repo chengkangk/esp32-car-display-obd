@@ -59,9 +59,9 @@ void data_and_scale() {
     CHECK(!e.publish(Field::Coolant, 216, 200));
     e.tick(200);
     auto s = e.snapshot(200);
-    CHECK(s.gauge_position == 14.5f && s.wheel_turns_per_second == 1.5f);
+    CHECK(s.gauge_position == 14.5f && s.wheel_turns_per_second == 4.0f);
     e.set_target(8000);
-    CHECK(e.snapshot(200).wheel_turns_per_second == 0.75f);
+    CHECK(e.snapshot(200).wheel_turns_per_second == 2.0f);
     e.set_target(4000);
     CHECK(!s.data.coolant.valid && !s.data.load.valid);
     CHECK(!e.snapshot(2100).data.rpm.valid && e.snapshot(2100).data.speed.valid);
@@ -69,10 +69,10 @@ void data_and_scale() {
     CHECK(e.publish(Field::Speed, 0, 2110));
     CHECK(e.publish(Field::Rpm, 4000, 2110));
     CHECK(e.snapshot(2110).gauge_position == 29);
-    CHECK(e.snapshot(2110).wheel_turns_per_second == 3.0f);
+    CHECK(e.snapshot(2110).wheel_turns_per_second == 8.0f);
     CHECK(e.publish(Field::Rpm, 65535, 2200));
     CHECK(e.snapshot(2200).gauge_position == 48);
-    CHECK(e.snapshot(2200).wheel_turns_per_second == 3.0f);
+    CHECK(e.snapshot(2200).wheel_turns_per_second == 8.0f);
     e.set_target(1); CHECK(e.snapshot(2200).target == 1);
     e.real_connected(false);
     CHECK(!e.snapshot(2200).data.rpm.valid);

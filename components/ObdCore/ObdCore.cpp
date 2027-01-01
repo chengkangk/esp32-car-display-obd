@@ -135,7 +135,7 @@ Snapshot Engine::snapshot(Millis now) const {
     s.effect = perfect_.phase();
     if (s.data.rpm.valid) {
         s.gauge_position = std::min(float(kGaugeCells - 1), s.data.rpm.value * float(kPerfectCell) / target_);
-        s.wheel_turns_per_second = 3.0f * std::min(1.0f, float(s.data.rpm.value) / target_);
+        s.wheel_turns_per_second = 8.0f * std::min(1.0f, float(s.data.rpm.value) / target_);
     }
     if (s.effect == EffectPhase::Playing && now >= perfect_.started())
         s.effect_frame = std::min<Millis>(32, (now - perfect_.started()) * 33 / kEffectDuration);
