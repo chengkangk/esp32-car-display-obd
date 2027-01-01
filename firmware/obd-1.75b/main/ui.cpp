@@ -190,6 +190,7 @@ void close_wifi_password() {
 void show(Page next) {
     if (page == Page::Editor && view.editing && next != Page::Editor) return;
     const bool changed = page != next;
+    if (changed && page == Page::Model) stop_car_prefetch();
     if (changed && page == Page::Network) {
         close_wifi_password();
         network_for_rpm = false;
@@ -710,7 +711,7 @@ void update(lv_timer_t *timer) {
     else if (!view.editing && page == Page::Editor) show(Page::Dashboard);
     // Poll completed Auto frames without imposing a 33ms wait on each JPEG.
     const bool playing_car = page == Page::Model && automatic && auto_running;
-    lv_timer_set_period(timer, playing_car ? 4 : 33);
+    lv_timer_set_period(timer, playing_car ? 1 : 33);
     if (holding && !moved && !consumed && time - pressed_at >= 1000 &&
         (page == Page::Dashboard || page == Page::Editor)) {
         consumed = true;
@@ -723,8 +724,10 @@ void update(lv_timer_t *timer) {
             step_model(auto_control.advance(tick, count, auto_direction));
         } else auto_control.reset(tick);
         if (!automatic && !holding) step_model(inertia.advance(tick));
-        const bool ok = present_material(model_image, Media::Car, model_frame,
-                                         playing_car && lv_obj_has_flag(model_error, LV_OBJ_FLAG_HIDDEN));
+        // The SD sequence runs opposite to the finger direction.
+        const int step = playing_car && lv_obj_has_flag(model_error, LV_OBJ_FLAG_HIDDEN)
+                             ? -auto_direction : 0;
+        const bool ok = present_material(model_image, Media::Car, model_frame, step);
         lv_obj_set_flag(model_error, LV_OBJ_FLAG_HIDDEN, ok);
     }
     if (page == Page::Network) update_wifi();

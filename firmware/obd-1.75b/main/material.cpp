@@ -10,6 +10,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "miniz.h"
 #include "src/misc/cache/instance/lv_image_cache.h"
 #include "src/misc/lv_area_private.h"
@@ -58,6 +59,20 @@ uint8_t *input;
 unsigned max_input;
 unsigned publications[2];
 unsigned car_direct, car_send_us;
+// One owner for the car file. Four predicted JPEGs plus the current
+// request and a slot pinned by the decoder. Never cache unverified bytes.
+struct CarPage {
+    uint8_t *data = nullptr;
+    unsigned index = none;
+    bool valid = false;
+};
+CarPage pages[6];
+CarPage *pinned;
+TaskHandle_t reader;
+SemaphoreHandle_t arrived;
+unsigned demand = none;
+int car_step;
+unsigned cache_hits;
 WheelRotor rotor;
 bool wheel_fallback = false;
 struct WheelReport { unsigned frames, ms, direct, max_gap; };
@@ -141,10 +156,92 @@ bool open_stream(Stream &s, unsigned kind) {
     ESP_LOGI(tag, "%s: %u frames", s.path, s.count);
     return true;
 }
-bool decode(Stream &s, unsigned index, unsigned slot, int64_t &read_done) {
+bool read_frame(Stream &s, unsigned index, uint8_t *dest) {
     const Entry &e = s.entries[index];
-    if (fseek(s.file, e.offset, SEEK_SET) || fread(input, 1, e.size, s.file) != e.size ||
-        esp_rom_crc32_le(0, input, e.size) != e.crc) return false;
+    return !fseek(s.file, e.offset, SEEK_SET) && fread(dest, 1, e.size, s.file) == e.size &&
+           esp_rom_crc32_le(0, dest, e.size) == e.crc;
+}
+
+// Cache metadata is protected by guard; all file I/O is outside it.
+CarPage *find_page(unsigned index) {
+    for (auto &p : pages) if (p.index == index) return &p;
+    return nullptr;
+}
+unsigned distance_from(unsigned base, unsigned index, int step, unsigned count) {
+    const unsigned delta = step < 0 ? base + count - index : index + count - base;
+    return delta >= count ? delta - count : delta;
+}
+void read_car_task(void *) {
+    auto &s = streams[0];
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        for (;;) {
+            portENTER_CRITICAL(&guard);
+            const unsigned base = s.requested;
+            unsigned index = demand;
+            if (index == none && car_step && base != none) {
+                unsigned look = base;
+                for (unsigned i = 0; i < std::min(5u, s.count); ++i) {
+                    if (!find_page(look)) { index = look; break; }
+                    look = car_step < 0 ? (look ? look-1 : s.count-1) :
+                                          (look+1 == s.count ? 0 : look+1);
+                }
+            }
+            CarPage *victim = nullptr;
+            if (index != none) {
+                for (auto &p : pages) {
+                    if (&p == pinned) continue;
+                    if (p.index == none || !car_step ||
+                        distance_from(base, p.index, car_step, s.count) >= 5) {
+                        victim = &p;
+                        break;
+                    }
+                }
+                // A direction change can put an outstanding demand outside
+                // the new window. Demand always wins over speculation.
+                if (!victim && demand != none) victim = pinned == pages ? &pages[1] : pages;
+            }
+            if (victim) victim->index = none;
+            portEXIT_CRITICAL(&guard);
+            if (!victim) break;
+            const bool ok = read_frame(s, index, victim->data);
+            portENTER_CRITICAL(&guard);
+            victim->valid = ok;
+            victim->index = index;
+            const bool needed = demand == index;
+            if (needed) {
+                pinned = victim;
+                demand = none;
+            }
+            portEXIT_CRITICAL(&guard);
+            if (needed) xSemaphoreGive(arrived);
+        }
+    }
+}
+void start_reader() {
+    auto &s = streams[0];
+    if (!s.count) return;
+    unsigned stride = 0;
+    for (unsigned i = 0; i < s.count; ++i) stride = std::max(stride, unsigned(s.entries[i].size));
+    stride = (stride + 15u) & ~15u;
+    auto *pool = stride <= 65536 ? allocate(6*stride) : nullptr;
+    if (pool) {
+        for (unsigned i = 0; i < 6; ++i) pages[i].data = pool + i*stride;
+        arrived = xSemaphoreCreateBinary();
+        if (arrived && xTaskCreatePinnedToCore(read_car_task, "car_read", 6144, nullptr,
+                                               7, &reader, 0) == pdPASS) {
+            ESP_LOGI(tag, "Car read-ahead: 6 x %u bytes", stride);
+            return;
+        }
+        if (arrived) vSemaphoreDelete(arrived);
+        heap_caps_free(pool);
+        reader = nullptr;
+    }
+    ESP_LOGW(tag, "Car read-ahead unavailable; using synchronous reads");
+}
+
+bool decode_payload(Stream &s, unsigned index, unsigned slot, uint8_t *input, int64_t &read_done) {
+    const Entry &e = s.entries[index];
     read_done = esp_timer_get_time();
     auto &image = s.frames[slot];
     if (image.header.cf == LV_COLOR_FORMAT_ARGB8888) {
@@ -174,6 +271,28 @@ bool decode(Stream &s, unsigned index, unsigned slot, int64_t &read_done) {
            jpeg_dec_get_outbuf_len(decoder, &bytes) == JPEG_ERR_OK && bytes > 0 &&
            unsigned(bytes) <= ((s.width + 15) & ~15u) * ((s.height + 15) & ~15u) * 2 &&
            jpeg_dec_process(decoder, &io) == JPEG_ERR_OK;
+}
+bool decode(Stream &s, unsigned index, unsigned slot, int64_t &read_done) {
+    if (&s != streams || !reader)
+        return read_frame(s, index, input) && decode_payload(s, index, slot, input, read_done);
+    portENTER_CRITICAL(&guard);
+    auto *page = find_page(index);
+    if (page) {
+        pinned = page;
+        ++cache_hits;
+    } else demand = index;
+    portEXIT_CRITICAL(&guard);
+    if (!page) {
+        xTaskNotifyGive(reader);
+        xSemaphoreTake(arrived, portMAX_DELAY);
+        page = pinned;
+    }
+    const bool ok = page->valid && decode_payload(s, index, slot, page->data, read_done);
+    portENTER_CRITICAL(&guard);
+    if (!ok) page->index = none;
+    pinned = nullptr;
+    portEXIT_CRITICAL(&guard);
+    return ok;
 }
 // Worker only. The very first request owns both untouched output slots.
 bool render_wheel(Stream &s, unsigned phase, unsigned slot, int64_t &started) {
@@ -206,7 +325,7 @@ void decode_task(void *) {
         int64_t window, last, read_us, jpeg_us;
         unsigned samples, baseline;
     } stats[2] = {};
-    unsigned direct_base = 0, send_base = 0;
+    unsigned direct_base = 0, send_base = 0, hit_base = 0;
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         portENTER_CRITICAL(&guard);
@@ -248,11 +367,16 @@ void decode_task(void *) {
                     if (!is_wheel) {
                         direct_base = direct;
                         send_base = send_us;
+                        hit_base = cache_hits;
                     }
                     window = end;
                     baseline = shown;
                     samples = 0;
                     read_us = jpeg_us = 0;
+                }
+                if (kind == 0 && !samples && end == window) {
+                    last = end;
+                    continue; // The baseline decode precedes the measured interval.
                 }
                 last = end;
                 read_us += read_done - start;
@@ -261,10 +385,11 @@ void decode_task(void *) {
                 if (end - window >= 3000000) {
                     if (!is_wheel) {
                         const unsigned sent = direct - direct_base;
-                        ESP_LOGI(tag, "car UI frames=%u interval_ms=%u mean_sd_crc_us=%u mean_jpeg_us=%u direct=%u mean_submit_us=%u",
+                        ESP_LOGI(tag, "car UI frames=%u interval_ms=%u mean_wait_us=%u mean_jpeg_us=%u direct=%u mean_submit_us=%u hits=%u/%u",
                                  shown - baseline, unsigned((end-window)/1000),
                                  unsigned(read_us/samples), unsigned(jpeg_us/samples), sent,
-                                 sent ? (send_us-send_base)/sent : 0);
+                                 sent ? (send_us-send_base)/sent : 0, cache_hits-hit_base, samples);
+                        hit_base = cache_hits;
                         direct_base = direct;
                         send_base = send_us;
                     } else if (rotor.texture) {
@@ -329,6 +454,7 @@ bool init_material() {
         ESP_LOGE(tag, "SD decoder unavailable");
         return false;
     }
+    start_reader();
     if (frame_count(Media::Gauge)) xTaskNotifyGive(worker);
     return true;
 }
@@ -364,16 +490,30 @@ void draw_gauge(lv_event_t *event) {
     layer->_clip_area = saved;
 }
 
-bool present_material(lv_obj_t *image, Media media, unsigned index, bool auto_play) {
+void stop_car_prefetch() {
+    portENTER_CRITICAL(&guard);
+    car_step = 0;
+    portEXIT_CRITICAL(&guard);
+}
+bool present_material(lv_obj_t *image, Media media, unsigned index, int auto_step) {
     auto &s = streams[static_cast<unsigned>(media)];
     if (!s.count) return false;
     index %= media == Media::Wheel ? WheelRotor::turn : s.count;
     portENTER_CRITICAL(&guard);
-    s.requested = index;
+    const bool auto_play = media == Media::Car && auto_step != 0;
+    const unsigned next = auto_step < 0 ? (index ? index-1 : s.count-1) :
+                                         (index+1 == s.count ? 0 : index+1);
+    if (media == Media::Car) car_step = auto_step;
+    // A completed look-ahead frame stays queued until its 13.5s timeline
+    // reaches it. If decoding fell behind, jump to the current target.
+    const bool early = auto_play && s.ready && s.count > 2 && s.completed == next;
+    const unsigned previous = s.requested;
+    s.requested = auto_play && (early || index == s.completed) ? next : index;
     const unsigned slot = s.back;
-    const bool ready = s.ready, failed = s.failed;
-    const bool pending = index != s.completed;
+    const bool ready = s.ready && !early, failed = s.failed;
+    const bool pending = s.requested != s.completed;
     portEXIT_CRITICAL(&guard);
+    if (reader && auto_play && previous != s.requested) xTaskNotifyGive(reader);
     if (ready) {
         const bool fast = auto_play && media == Media::Car && lv_image_get_src(image) &&
                           lv_display_is_invalidation_enabled(lv_display_get_default());
