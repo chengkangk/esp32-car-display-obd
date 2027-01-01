@@ -11,5 +11,6 @@ bool present_material(lv_obj_t *image, Media media, unsigned index, int auto_ste
 void stop_car_prefetch();
 // Gauge uses a plain LVGL object so the transparent center can be skipped.
 void draw_gauge(lv_event_t *event);
+void sync_wheel_rows(lv_event_t *event);
 bool present_wheel(lv_obj_t *image, unsigned phase, bool unobstructed, bool &advanced);
 }

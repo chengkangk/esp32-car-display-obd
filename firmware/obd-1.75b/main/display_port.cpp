@@ -48,8 +48,14 @@ bool wait_dma(lv_display_t *disp) {
     }
     return true;
 }
-bool begin_direct(lv_display_t *disp) {
-    if (!active_panel || disp->inv_p || disp->flush_wait_cb) return false;
+bool begin_direct(lv_display_t *disp, unsigned damage_budget = 0) {
+    if (!active_panel || disp->flush_wait_cb) return false;
+    for (unsigned i = 0; i < disp->inv_p; ++i) {
+        const auto &area = disp->inv_areas[i];
+        const unsigned pixels = lv_area_get_size(&area);
+        if (pixels > damage_budget) return false;
+        damage_budget -= pixels;
+    }
     return wait_dma(disp);
 }
 bool send_strip(lv_display_t *disp, int x, int y, int right, int bottom, uint16_t *buf) {
@@ -105,7 +111,9 @@ bool obd_draw_car(const lv_image_dsc_t &frame) {
 
 bool obd_draw_wheel(const app::WheelRotor &rotor, unsigned phase) {
     auto *disp = lv_display_get_default();
-    if (!begin_direct(disp)) return false;
+    // Let LVGL composite small gauge and RPM updates after the wheel.
+    // Full page transitions still go through the normal display pipeline.
+    if (!begin_direct(disp, 466 * 96)) return false;
     constexpr int offset = (BSP_LCD_H_RES - 320) / 2;
     const app::WheelRotor::Rotation rotation(phase + app::WheelRotor::turn / 4);
     int slot = 0;

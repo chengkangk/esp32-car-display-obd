@@ -135,8 +135,7 @@ Snapshot Engine::snapshot(Millis now) const {
     s.effect = perfect_.phase();
     if (s.data.rpm.valid) {
         s.gauge_position = std::min(float(kGaugeCells - 1), s.data.rpm.value * float(kPerfectCell) / target_);
-        // Visual speed, independent of road speed and the user-defined Perfect target.
-        s.wheel_turns_per_second = std::min(1.0f, s.data.rpm.value / 8000.0f);
+        s.wheel_turns_per_second = 3.0f * std::min(1.0f, float(s.data.rpm.value) / target_);
     }
     if (s.effect == EffectPhase::Playing && now >= perfect_.started())
         s.effect_frame = std::min<Millis>(32, (now - perfect_.started()) * 33 / kEffectDuration);

@@ -4,6 +4,21 @@
 #include <cstdint>
 
 namespace app {
+struct WheelMotion {
+    float phase = 0, speed = 0;
+
+    // Integrate the exponential speed curve over the actual frame interval.
+    // A delayed refresh must not apply the final speed to the whole interval.
+    void advance(float target, float seconds) {
+        constexpr float tau = 0.085f;
+        const float delta = (target - speed) * (1.f - std::exp(-seconds / tau));
+        phase += target * seconds - tau * delta;
+        phase -= std::floor(phase);
+        speed += delta;
+        if (std::abs(target - speed) < 0.001f) speed = target;
+    }
+};
+
 struct WheelRotor {
     static constexpr int side = 320, pitch = side;
     static constexpr unsigned turn = 65536;

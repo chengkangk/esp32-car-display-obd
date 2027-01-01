@@ -78,6 +78,41 @@ bool wheel_fallback = false;
 struct WheelReport { unsigned frames, ms, direct, max_gap; };
 WheelReport report{};
 bool can_blit = false;
+unsigned direct_phase = none;
+// The decoder owns the back slot until the GUI consumes it. Compare against
+// the displayed frame here, keeping the PSRAM scan off the UI thread.
+struct GaugeDamage {
+    lv_area_t areas[20];
+    unsigned count = 0;
+    bool full = true;
+
+    void compare(const uint8_t *front, const uint8_t *back) {
+        count = 0;
+        full = true;
+        constexpr int step = 16, size = 466;
+        for (int y = 0; y < size; y += step) {
+            const int bottom = std::min(y + step, size);
+            int left = -1;
+            for (int x = 0; x < size; x += step) {
+                const int bytes = std::min(step, size - x) * 4;
+                bool changed = false;
+                for (int row = y; row < bottom; ++row) {
+                    const int offset = (row * size + x) * 4;
+                    if (std::memcmp(front + offset, back + offset, bytes)) {
+                        changed = true;
+                        break;
+                    }
+                }
+                if (changed && left < 0) left = x;
+                if (left < 0 || (changed && x + step < size)) continue;
+                if (count == sizeof(areas) / sizeof(areas[0])) return;
+                areas[count++] = {left, y, changed ? size-1 : x-1, bottom-1};
+                left = -1;
+            }
+        }
+        full = false;
+    }
+} gauge_damage;
 constexpr int gauge_border = 101; // 466 minus the transparent 264px center
 bool gauge_hole[2];
 // Only the decoder accesses this cache. Replacement packs may have a
@@ -257,6 +292,9 @@ bool decode_payload(Stream &s, unsigned index, unsigned slot, uint8_t *input, in
                 gauge_layout[index] = !clear_center(s.pixels[slot]) ? -1 :
                                       clear_disc(s.pixels[slot]) ? 2 : 1;
             gauge_hole[slot] = gauge_layout[index] > 0;
+            gauge_damage.full = true;
+            if (can_blit && gauge_layout[index] == 2)
+                gauge_damage.compare(s.pixels[1-slot], s.pixels[slot]);
         }
         return true;
     }
@@ -520,7 +558,9 @@ bool present_material(lv_obj_t *image, Media media, unsigned index, int auto_ste
         if (media == Media::Gauge) {
             can_blit = gauge_layout[s.completed] == 2;
             lv_obj_set_user_data(image, &s.frames[slot]);
-            lv_obj_invalidate(image);
+            if (gauge_damage.full) lv_obj_invalidate(image);
+            else for (unsigned i = 0; i < gauge_damage.count; ++i)
+                lv_obj_invalidate_area(image, &gauge_damage.areas[i]);
         } else {
             // Keep LVGL's front image current for pause, page changes and
             // redraws, without scheduling a second draw of the same frame.
@@ -554,6 +594,23 @@ bool present_material(lv_obj_t *image, Media media, unsigned index, int auto_ste
     return !failed;
 }
 
+// A partial LVGL redraw (e.g. the edge of a digit or gauge tile) may
+// overlap the direct strips. Supply just those rows at the same phase.
+void sync_wheel_rows(lv_event_t *event) {
+    if (direct_phase == none) return;
+    auto *image = lv_event_get_target_obj(event);
+    const auto *src = static_cast<const lv_image_dsc_t *>(lv_image_get_src(image));
+    if (!src) return;
+    lv_area_t bounds, clip;
+    lv_obj_get_coords(image, &bounds);
+    if (!lv_area_intersect(&clip, &bounds, &lv_event_get_layer(event)->_clip_area)) return;
+    const int top = clip.y1 - bounds.y1;
+    auto &s = streams[static_cast<unsigned>(Media::Wheel)];
+    auto *pixels = reinterpret_cast<uint16_t *>(s.pixels[src == &s.frames[1]]);
+    rotor.strip<false>(pixels + top * WheelRotor::side, WheelRotor::Rotation(direct_phase),
+                       top, clip.y2 - bounds.y1 + 1, 0);
+}
+
 bool present_wheel(lv_obj_t *image, unsigned phase, bool unobstructed, bool &advanced) {
     static unsigned last_phase = none;
     static uint32_t start = 0, last = 0;
@@ -570,14 +627,13 @@ bool present_wheel(lv_obj_t *image, unsigned phase, bool unobstructed, bool &adv
     // wheel request. Keep a valid LVGL image for full redraws and overlays.
     const bool changed = last_phase != phase;
     const bool direct = changed && unobstructed && can_blit && obd_draw_wheel(rotor, phase);
-    static bool stale = false;
-    if (!direct && (changed || stale)) {
+    if (!direct && (changed || direct_phase != none)) {
         auto &s = streams[static_cast<unsigned>(Media::Wheel)];
         lv_image_cache_drop(src);
         rotor.render(reinterpret_cast<uint16_t *>(s.pixels[src == &s.frames[1]]), phase);
         lv_obj_invalidate(image);
     }
-    stale = direct;
+    direct_phase = direct ? phase : none;
     if (!changed) return true;
     advanced = true;
     last_phase = phase;

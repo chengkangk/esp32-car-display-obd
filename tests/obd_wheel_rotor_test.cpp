@@ -4,6 +4,21 @@
 
 int main() {
     using app::WheelRotor;
+    app::WheelMotion regular, uneven;
+    for (int i = 0; i < 6; ++i) regular.advance(3, .016f);
+    uneven.advance(3, .034f);
+    uneven.advance(3, .062f);
+    assert(std::abs(regular.phase - uneven.phase) < 1e-5f);
+    assert(regular.speed > 0 && regular.speed < 3);
+    for (int i = 0; i < 60; ++i) regular.advance(3, .016f);
+    assert(regular.speed == 3);
+    const float start = regular.phase;
+    regular.advance(3, .016f);
+    assert(std::abs(regular.phase - start - .048f) < 1e-5f);
+    regular.advance(0, .016f);
+    assert(regular.speed > 0 && regular.speed < 3);
+    for (int i = 0; i < 60; ++i) regular.advance(0, .016f);
+    assert(regular.speed == 0);
     std::vector<uint16_t> src(320*320), out(src.size()), texture(640*640);
     src[30*320+159] = 0xffff;
     WheelRotor rotor;

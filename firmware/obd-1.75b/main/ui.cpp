@@ -2,6 +2,7 @@
 #include "runtime.hpp"
 #include "material.hpp"
 #include "wheel_rotor.hpp"
+#include "esp_timer.h"
 #include "TouchControl.hpp"
 #include "lvgl.h"
 #include <algorithm>
@@ -28,7 +29,7 @@ lv_obj_t *digit_values[4], *editor_hint, *arrow_up, *arrow_down;
 lv_obj_t *digital_group, *wheel_group, *wheel_rpm, *gauge, *effect, *model_error;
 constexpr int digit_start = 149, digit_stride = 56;
 bool wheel = false, wheel_available = true;
-float wheel_phase = 0, wheel_speed = 0;
+WheelMotion motion;
 lv_obj_t *mode_buttons[3], *brightness_slider, *brightness_label;
 lv_obj_t *wifi_status, *wifi_choices, *wifi_switch, *wifi_refresh, *wifi_spinner;
 lv_obj_t *wifi_network_rows, *wifi_password_page, *wifi_password_title, *wifi_password;
@@ -46,7 +47,8 @@ lv_point_t pressed;
 int last_x = 0, drag_pixels = 0;
 ObdTouchInertia inertia;
 ObdAutoControl auto_control;
-obd::Millis pressed_at = 0, frame_at = 0;
+obd::Millis pressed_at = 0;
+int64_t frame_at = 0;
 unsigned model_frame = 0;
 
 lv_obj_t *label(lv_obj_t *parent, const char *text, int x, int y,
@@ -113,6 +115,7 @@ lv_obj_t *large_text(lv_obj_t *parent, const char *text, int x, int y, int scale
 }
 void sync_wheel_refresh() {
     frame_at = 0;
+    motion.speed = 0;
     auto *timer = lv_display_get_refr_timer(lv_display_get_default());
     const bool active = wheel && page == Page::Dashboard;
     lv_timer_set_period(timer, active ? 16 : LV_DEF_REFR_PERIOD);
@@ -122,20 +125,16 @@ void sync_wheel_refresh() {
 // Use direct strips only when no overlay needs compositing.
 void refresh_wheel(lv_event_t *) {
     if (!wheel || page != Page::Dashboard) return;
-    const auto time = now();
-    const float dt = frame_at ? std::min(0.1f, float(time - frame_at) / 1000.f) : 0;
+    const auto time = esp_timer_get_time();
+    const float dt = frame_at ? std::min(0.1f, float(time - frame_at) * 1e-6f) : 0;
     frame_at = time;
-    const float target = view.dashboard.wheel_turns_per_second;
-    if (!target) wheel_speed = 0;
-    else wheel_speed += (target - wheel_speed) * dt / (0.13f + dt);
-    wheel_phase += wheel_speed * dt;
-    wheel_phase -= std::floor(wheel_phase);
-    const unsigned index = unsigned(wheel_phase * WheelRotor::turn);
+    motion.advance(view.dashboard.wheel_turns_per_second, dt);
+    const unsigned index = unsigned(motion.phase * WheelRotor::turn);
     bool advanced = false;
     const bool clear = lv_obj_has_flag(effect, LV_OBJ_FLAG_HIDDEN) && !*lv_label_get_text(status);
     wheel_available = present_wheel(dashboard_image, index, clear, advanced);
     auto *timer = lv_display_get_refr_timer(lv_display_get_default());
-    lv_timer_set_period(timer, !advanced && wheel_speed > 0 && wheel_available ? 3 : 16);
+    lv_timer_set_period(timer, !advanced && motion.speed > 0 && wheel_available ? 3 : 16);
     lv_timer_resume(timer);
 }
 void set_wheel(bool enabled) {
@@ -149,6 +148,7 @@ void create_instruments(lv_obj_t *dashboard, lv_obj_t *editor) {
     // The opaque 320x320 JPEG corners intersect the ring. Paint the wheel
     // first so the original transparent gauge and its glow stay above it.
     dashboard_image = picture(dashboard, 0, 0);
+    lv_obj_add_event_cb(dashboard_image, sync_wheel_rows, LV_EVENT_DRAW_MAIN_BEGIN, nullptr);
     gauge = group(dashboard);
     lv_obj_remove_flag(gauge, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(gauge, draw_gauge, LV_EVENT_DRAW_MAIN, nullptr);
