@@ -1,5 +1,7 @@
 #include "sd_install.hpp"
 #include "material.hpp"
+#include "wheel_rotor.hpp"
+#include "display_port.hpp"
 #include "bsp/esp-bsp.h"
 #include "esp_heap_caps.h"
 #include "esp_jpeg_dec.h"
@@ -10,6 +12,7 @@
 #include "freertos/task.h"
 #include "miniz.h"
 #include "src/misc/cache/instance/lv_image_cache.h"
+#include "src/misc/lv_area_private.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -53,7 +56,31 @@ jpeg_dec_handle_t decoder;
 tinfl_decompressor *inflater;
 uint8_t *input;
 unsigned max_input;
-unsigned car_publications;
+unsigned publications[2];
+WheelRotor rotor;
+bool wheel_fallback = false;
+struct WheelReport { unsigned frames, ms, direct, max_gap; };
+WheelReport report{};
+bool can_blit = false;
+constexpr int gauge_border = 101; // 466 minus the transparent 264px center
+bool gauge_hole[2];
+// Only the decoder accesses this cache. Replacement packs may have a
+// different design, so inspect the actual alpha channel once per frame.
+int8_t gauge_layout[49] = {};
+bool clear_center(const uint8_t *pixels) {
+    for (int y = gauge_border; y < 466 - gauge_border; ++y)
+        for (int x = gauge_border; x < 466 - gauge_border; ++x)
+            if (pixels[(y * 466 + x) * 4 + 3]) return false;
+    return true;
+}
+bool clear_disc(const uint8_t *pixels) {
+    for (int y = 72; y < 394; ++y)
+        for (int x = 72; x < 394; ++x) {
+            const int dx = 2*x-465, dy = 2*y-465;
+            if (dx*dx + dy*dy <= 332*332 && pixels[(y*466+x)*4+3]) return false;
+        }
+    return true;
+}
 
 uint8_t *allocate(size_t size) {
     return static_cast<uint8_t *>(heap_caps_aligned_alloc(16, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
@@ -125,7 +152,15 @@ bool decode(Stream &s, unsigned index, unsigned slot, int64_t &read_done) {
         const auto status = tinfl_decompress(inflater, input, &in_size, s.pixels[slot],
             s.pixels[slot], &out_size,
             TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
-        return status == TINFL_STATUS_DONE && in_size == e.size && out_size == image.data_size;
+        if (status != TINFL_STATUS_DONE || in_size != e.size || out_size != image.data_size)
+            return false;
+        if (&s == &streams[static_cast<unsigned>(Media::Gauge)]) {
+            if (!gauge_layout[index])
+                gauge_layout[index] = !clear_center(s.pixels[slot]) ? -1 :
+                                      clear_disc(s.pixels[slot]) ? 2 : 1;
+            gauge_hole[slot] = gauge_layout[index] > 0;
+        }
+        return true;
     }
     jpeg_dec_io_t io = {};
     io.inbuf = input;
@@ -139,12 +174,46 @@ bool decode(Stream &s, unsigned index, unsigned slot, int64_t &read_done) {
            unsigned(bytes) <= ((s.width + 15) & ~15u) * ((s.height + 15) & ~15u) * 2 &&
            jpeg_dec_process(decoder, &io) == JPEG_ERR_OK;
 }
+// Worker only. The very first request owns both untouched output slots.
+bool render_wheel(Stream &s, unsigned phase, unsigned slot, int64_t &started) {
+    if (!rotor.texture && !wheel_fallback) {
+        auto *storage = reinterpret_cast<uint16_t *>(
+            allocate(WheelRotor::pitch * WheelRotor::pitch * sizeof(uint16_t)));
+        if (storage && decode(s, 0, slot, started)) {
+            rotor.prepare(reinterpret_cast<const uint16_t *>(s.pixels[slot]), storage);
+            // Pixels outside the fixed circular footprint stay black forever.
+            for (auto *p : s.pixels) memset(p, 0, s.frames[0].data_size);
+            ESP_LOGI(tag, "Wheel RAM rotation ready: native RGB565");
+        } else {
+            heap_caps_free(storage);
+            wheel_fallback = true;
+            ESP_LOGW(tag, "Wheel texture unavailable, using SD sequence");
+        }
+    }
+    if (wheel_fallback) {
+        const unsigned step = phase * s.count / WheelRotor::turn;
+        return decode(s, step ? s.count - step : 0, slot, started);
+    }
+    started = esp_timer_get_time();
+    rotor.render(reinterpret_cast<uint16_t *>(s.pixels[slot]), phase);
+    return true;
+}
+
 void decode_task(void *) {
     bool gauge_reported = false;
-    int64_t window = 0, last = 0, read_us = 0, jpeg_us = 0;
-    unsigned samples = 0, baseline = 0;
+    struct Stats {
+        int64_t window, last, read_us, jpeg_us;
+        unsigned samples, baseline;
+    } stats[2] = {};
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        portENTER_CRITICAL(&guard);
+        const auto sample = report;
+        report = {};
+        portEXIT_CRITICAL(&guard);
+        if (sample.ms)
+            ESP_LOGI(tag, "wheel UI frames=%u interval_ms=%u direct=%u max_gap_ms=%u",
+                     sample.frames, sample.ms, sample.direct, sample.max_gap);
         for (auto &s : streams) {
             portENTER_CRITICAL(&guard);
             const unsigned index = s.requested, slot = s.back;
@@ -153,7 +222,9 @@ void decode_task(void *) {
             if (!pending) continue;
             const auto start = esp_timer_get_time();
             int64_t read_done = 0;
-            const bool ok = decode(s, index, slot, read_done);
+            const bool is_wheel = &s == &streams[static_cast<unsigned>(Media::Wheel)];
+            const bool ok = is_wheel ? render_wheel(s, index, slot, read_done)
+                                     : decode(s, index, slot, read_done);
             if (!ok) ESP_LOGE(tag, "Read/decode failed: %s frame %u", s.path, index);
             if (ok && !gauge_reported && &s == &streams[static_cast<unsigned>(Media::Gauge)]) {
                 gauge_reported = true;
@@ -164,12 +235,14 @@ void decode_task(void *) {
             s.completed = index;
             s.ready = ok;
             s.failed = !ok;
-            const unsigned shown = car_publications;
+            const auto kind = &s - streams;
+            const unsigned shown = kind < 2 ? publications[kind] : 0;
             portEXIT_CRITICAL(&guard);
-            if (ok && &s == &streams[0]) {
+            if (ok && kind < 2) {
+                auto &[window, last, read_us, jpeg_us, samples, baseline] = stats[kind];
                 const auto end = esp_timer_get_time();
                 if (!window || start - last > 500000) {
-                    window = start;
+                    window = end;
                     baseline = shown;
                     samples = 0;
                     read_us = jpeg_us = 0;
@@ -179,10 +252,18 @@ void decode_task(void *) {
                 jpeg_us += end - read_done;
                 ++samples;
                 if (end - window >= 3000000) {
-                    ESP_LOGI(tag, "car UI frames=%u interval_ms=%u mean_sd_crc_us=%u mean_jpeg_us=%u",
-                             shown - baseline, unsigned((end-window)/1000),
-                             unsigned(read_us/samples), unsigned(jpeg_us/samples));
-                    window = 0;
+                    if (is_wheel && rotor.texture) {
+                        ESP_LOGI(tag, "wheel UI frames=%u interval_ms=%u mean_rotate_us=%u",
+                                 shown - baseline, unsigned((end-window)/1000), unsigned(jpeg_us/samples));
+                    } else {
+                        ESP_LOGI(tag, "%s UI frames=%u interval_ms=%u mean_sd_crc_us=%u mean_jpeg_us=%u",
+                                 kind ? "wheel" : "car", shown - baseline, unsigned((end-window)/1000),
+                                 unsigned(read_us/samples), unsigned(jpeg_us/samples));
+                    }
+                    window = end;
+                    baseline = shown;
+                    samples = 0;
+                    read_us = jpeg_us = 0;
                 }
             }
         }
@@ -238,10 +319,40 @@ bool init_material() {
 }
 unsigned frame_count(Media media) { return streams[static_cast<unsigned>(media)].count; }
 
+void draw_gauge(lv_event_t *event) {
+    auto *obj = lv_event_get_target_obj(event);
+    auto *src = static_cast<const lv_image_dsc_t *>(lv_obj_get_user_data(obj));
+    if (!src) return;
+    auto *layer = lv_event_get_layer(event);
+    lv_area_t bounds;
+    lv_obj_get_coords(obj, &bounds);
+    lv_draw_image_dsc_t dsc;
+    lv_draw_image_dsc_init(&dsc);
+    dsc.base.obj = obj;
+    dsc.src = src;
+    const auto &s = streams[static_cast<unsigned>(Media::Gauge)];
+    if (!gauge_hole[src == &s.frames[1]]) {
+        lv_draw_image(layer, &dsc, &bounds);
+        return;
+    }
+    const auto saved = layer->_clip_area;
+    const auto [l, t, r, b] = bounds;
+    constexpr int n = gauge_border;
+    const lv_area_t bands[] = {
+        {l, t, r, t+n-1}, {l, b-n+1, r, b},
+        {l, t+n, l+n-1, b-n}, {r-n+1, t+n, r, b-n},
+    };
+    for (const auto &band : bands) {
+        if (lv_area_intersect(&layer->_clip_area, &saved, &band))
+            lv_draw_image(layer, &dsc, &bounds);
+    }
+    layer->_clip_area = saved;
+}
+
 bool present_material(lv_obj_t *image, Media media, unsigned index) {
     auto &s = streams[static_cast<unsigned>(media)];
     if (!s.count) return false;
-    index %= s.count;
+    index %= media == Media::Wheel ? WheelRotor::turn : s.count;
     portENTER_CRITICAL(&guard);
     s.requested = index;
     const unsigned slot = s.back;
@@ -249,15 +360,70 @@ bool present_material(lv_obj_t *image, Media media, unsigned index) {
     const bool pending = index != s.completed;
     portEXIT_CRITICAL(&guard);
     if (ready) {
-        lv_image_set_src(image, &s.frames[slot]);
+        if (media == Media::Gauge) {
+            can_blit = gauge_layout[s.completed] == 2;
+            lv_obj_set_user_data(image, &s.frames[slot]);
+            lv_obj_invalidate(image);
+        } else {
+            lv_image_set_src(image, &s.frames[slot]);
+        }
         lv_image_cache_drop(&s.frames[1-slot]);
         portENTER_CRITICAL(&guard);
         s.back = 1-slot;
         s.ready = false;
-        if (media == Media::Car) ++car_publications;
+        if (media == Media::Car || media == Media::Wheel) ++publications[static_cast<unsigned>(media)];
         portEXIT_CRITICAL(&guard);
     }
     if (pending) xTaskNotifyGive(worker);
     return !failed;
+}
+
+bool present_wheel(lv_obj_t *image, unsigned phase, bool unobstructed, bool &advanced) {
+    static unsigned last_phase = none;
+    static uint32_t start = 0, last = 0;
+    static WheelReport window{};
+    advanced = false;
+    auto *src = static_cast<const lv_image_dsc_t *>(lv_image_get_src(image));
+    if (!src) return present_material(image, Media::Wheel, 0);
+    if (wheel_fallback) {
+        const bool ok = present_material(image, Media::Wheel, phase);
+        advanced = src != lv_image_get_src(image);
+        return ok;
+    }
+    // The worker handed over the first frame and will never receive another
+    // wheel request. Keep a valid LVGL image for full redraws and overlays.
+    const bool changed = last_phase != phase;
+    const bool direct = changed && unobstructed && can_blit && obd_draw_wheel(rotor, phase);
+    static bool stale = false;
+    if (!direct && (changed || stale)) {
+        auto &s = streams[static_cast<unsigned>(Media::Wheel)];
+        lv_image_cache_drop(src);
+        rotor.render(reinterpret_cast<uint16_t *>(s.pixels[src == &s.frames[1]]), phase);
+        lv_obj_invalidate(image);
+    }
+    stale = direct;
+    if (!changed) return true;
+    advanced = true;
+    last_phase = phase;
+    const uint32_t now = lv_tick_get();
+    if (!start || now-last > 500) {
+        start = now;
+        window = {};
+    } else {
+        ++window.frames;
+        window.direct += direct;
+        window.max_gap = std::max(window.max_gap, unsigned(now-last));
+        if (now-start >= 3000) {
+            window.ms = now-start;
+            portENTER_CRITICAL(&guard);
+            report = window;
+            portEXIT_CRITICAL(&guard);
+            xTaskNotifyGive(worker);
+            start = now;
+            window = {};
+        }
+    }
+    last = now;
+    return true;
 }
 }

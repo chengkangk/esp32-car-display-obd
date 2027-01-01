@@ -1,6 +1,7 @@
 #include "settings_services.hpp"
 #include "runtime.hpp"
 #include "material.hpp"
+#include "wheel_rotor.hpp"
 #include "TouchControl.hpp"
 #include "lvgl.h"
 #include <algorithm>
@@ -26,7 +27,7 @@ lv_obj_t *rpm_label, *speed_label, *temperature, *status;
 lv_obj_t *digit_values[4], *editor_hint, *arrow_up, *arrow_down;
 lv_obj_t *digital_group, *wheel_group, *wheel_rpm, *gauge, *effect, *model_error;
 constexpr int digit_start = 149, digit_stride = 56;
-bool wheel = false;
+bool wheel = false, wheel_available = true;
 float wheel_phase = 0, wheel_speed = 0;
 lv_obj_t *mode_buttons[3], *brightness_slider, *brightness_label;
 lv_obj_t *wifi_status, *wifi_choices, *wifi_switch, *wifi_refresh, *wifi_spinner;
@@ -110,18 +111,47 @@ lv_obj_t *large_text(lv_obj_t *parent, const char *text, int x, int y, int scale
     lv_obj_set_style_transform_scale(obj, scale, 0);
     return obj;
 }
+void sync_wheel_refresh() {
+    frame_at = 0;
+    auto *timer = lv_display_get_refr_timer(lv_display_get_default());
+    const bool active = wheel && page == Page::Dashboard;
+    lv_timer_set_period(timer, active ? 16 : LV_DEF_REFR_PERIOD);
+    if (active) lv_timer_resume(timer);
+}
+
+// Use direct strips only when no overlay needs compositing.
+void refresh_wheel(lv_event_t *) {
+    if (!wheel || page != Page::Dashboard) return;
+    const auto time = now();
+    const float dt = frame_at ? std::min(0.1f, float(time - frame_at) / 1000.f) : 0;
+    frame_at = time;
+    const float target = view.dashboard.wheel_turns_per_second;
+    if (!target) wheel_speed = 0;
+    else wheel_speed += (target - wheel_speed) * dt / (0.13f + dt);
+    wheel_phase += wheel_speed * dt;
+    wheel_phase -= std::floor(wheel_phase);
+    const unsigned index = unsigned(wheel_phase * WheelRotor::turn);
+    bool advanced = false;
+    const bool clear = lv_obj_has_flag(effect, LV_OBJ_FLAG_HIDDEN) && !*lv_label_get_text(status);
+    wheel_available = present_wheel(dashboard_image, index, clear, advanced);
+    auto *timer = lv_display_get_refr_timer(lv_display_get_default());
+    lv_timer_set_period(timer, !advanced && wheel_speed > 0 && wheel_available ? 3 : 16);
+    lv_timer_resume(timer);
+}
 void set_wheel(bool enabled) {
     wheel = enabled;
     lv_obj_set_flag(digital_group, LV_OBJ_FLAG_HIDDEN, enabled);
     lv_obj_set_flag(wheel_group, LV_OBJ_FLAG_HIDDEN, !enabled);
     lv_obj_set_flag(dashboard_image, LV_OBJ_FLAG_HIDDEN, !enabled);
-    frame_at = 0;
+    sync_wheel_refresh();
 }
 void create_instruments(lv_obj_t *dashboard, lv_obj_t *editor) {
     // The opaque 320x320 JPEG corners intersect the ring. Paint the wheel
     // first so the original transparent gauge and its glow stay above it.
     dashboard_image = picture(dashboard, 0, 0);
-    gauge = picture(dashboard, 0, 0);
+    gauge = group(dashboard);
+    lv_obj_remove_flag(gauge, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(gauge, draw_gauge, LV_EVENT_DRAW_MAIN, nullptr);
     digital_group = group(dashboard);
     rpm_label = large_text(digital_group, "--", 233, 142, 400);
     icon(digital_group, Icon::Engine, 191, 220, 60);
@@ -166,7 +196,7 @@ void show(Page next) {
         wifi_switch_pending = false;
     }
     page = next;
-    if (changed) frame_at = 0;
+    if (changed) sync_wheel_refresh();
     if (changed && next == Page::Network) wifi_scan_on_entry = true;
     for (unsigned i = 0; i < 5; ++i) {
         if (i == static_cast<unsigned>(page)) lv_obj_remove_flag(pages[i], LV_OBJ_FLAG_HIDDEN);
@@ -715,15 +745,7 @@ void update(lv_timer_t *) {
     const unsigned cell = static_cast<unsigned>(std::lround(s.gauge_position));
     bool available = present_material(gauge, Media::Gauge, cell);
     if (wheel) {
-        const float dt = frame_at ? std::min(0.1f, float(time - frame_at) / 1000.f) : 0;
-        frame_at = time;
-        const float target = s.wheel_turns_per_second;
-        if (!target) wheel_speed = 0;
-        else wheel_speed += (target - wheel_speed) * dt / (0.13f + dt);
-        wheel_phase += wheel_speed * dt;
-        wheel_phase -= std::floor(wheel_phase);
-        const auto index = unsigned(wheel_phase * frame_count(Media::Wheel));
-        available &= present_material(dashboard_image, Media::Wheel, index);
+        available &= wheel_available;
     } else {
         set_readout(speed_label, s.data.speed);
         set_readout(temperature, s.data.coolant, "°");
@@ -759,6 +781,7 @@ void create_ui() {
     create_wifi(network);
     show(Page::Model);
     lv_obj_invalidate(screen);
+    lv_display_add_event_cb(lv_display_get_default(), refresh_wheel, LV_EVENT_REFR_START, nullptr);
     lv_timer_create(update, 33, nullptr);
 }
 } // namespace app
